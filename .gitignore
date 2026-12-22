@@ -1,0 +1,10 @@
+target/
+*.wal
+*.wal.*
+*.jfr
+.idea/
+*.iml
+data/
+logs/
+*.log
+.DS_Store
