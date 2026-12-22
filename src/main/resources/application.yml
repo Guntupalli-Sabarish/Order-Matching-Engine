@@ -1,0 +1,36 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: order-matching-engine
+  datasource:
+    url: jdbc:postgresql://localhost:5432/ome
+    username: ome
+    password: ome
+    hikari:
+      initialization-fail-timeout: -1
+      connection-timeout: 2000
+      maximum-pool-size: 4
+  sql:
+    init:
+      mode: never
+
+ome:
+  journal-path: ./data/engine.wal
+  flush-policy: FSYNC_EVERY_BATCH
+  inbound-queue-capacity: 16384
+  sequenced-queue-capacity: 16384
+  outbound-queue-capacity: 32768
+  max-batch-size: 256
+  api:
+    request-timeout-ms: 2000
+  projection:
+    enabled: true
+    queue-capacity: 32768
+    batch-size: 256
+    retry-backoff-ms: 1000
+  feed:
+    enabled: true
+    broadcast-queue-capacity: 32768
+    client-queue-capacity: 1024
