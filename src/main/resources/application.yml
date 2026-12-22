@@ -5,12 +5,13 @@ spring:
   application:
     name: order-matching-engine
   datasource:
-    url: jdbc:postgresql://localhost:5432/ome
+    url: jdbc:postgresql://localhost:5432/ome?connectTimeout=2&socketTimeout=5
     username: ome
     password: ome
     hikari:
       initialization-fail-timeout: -1
       connection-timeout: 2000
+      validation-timeout: 1500
       maximum-pool-size: 4
   sql:
     init:
