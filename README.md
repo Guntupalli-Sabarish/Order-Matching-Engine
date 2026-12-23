@@ -2,7 +2,7 @@
 
 A single-server Java 21 **stock-exchange-style order matching engine**: it takes buy and sell orders over REST, matches them by **price, then arrival time**, and writes every command to a log so the exact same state can be rebuilt after a crash.
 
-> **New here? Read in this order:** [What is this?](#what-is-this) → [Quick start](#quick-start) → [Try it](#try-it) → [How an order flows](#how-an-order-flows) → [Architecture](#architecture) → [API](#rest--websocket-api) → [Design rules](#design-rules) → [Durability and failure modes](#durability-and-failure-modes) → [Tests](#run-the-tests) → [Benchmarks](#benchmarks-profiling--optimization). The sections go from easy to detailed.
+> **New here? Read in this order:** [What is this?](#what-is-this) → [Glossary](#glossary) → [Quick start](#quick-start) → [Try it](#try-it) → [How an order flows](#how-an-order-flows) → [Architecture](#architecture) → [API](#rest--websocket-api) → [Design rules](#design-rules) → [Durability and failure modes](#durability-and-failure-modes) → [Tests](#run-the-tests) → [Benchmarks](#benchmarks-profiling--optimization). The sections go from easy to detailed.
 
 ## What is this?
 
@@ -21,6 +21,24 @@ This engine solves that problem on a single Java 21 server by isolating a **100%
 - **Deterministic Sequencing & Recovery:** Every order or cancel command is assigned a monotonic sequence number and timestamp, framed with a `CRC32` checksum, and written to the WAL *before* reaching the matcher. The matcher reads no wall clock and uses no randomness, so replaying the WAL after a crash reconstructs the exact order books, trades, and idempotency state.
 - **Zero I/O on the Hot Path:** The matching thread mutates in-memory books exclusively and never waits on disk reads, database transactions, or network sockets.
 - **Decoupled Persistence & Market Data:** Outbound events fan out asynchronously to an in-memory read model (the matcher never blocks on it), an idempotent PostgreSQL 18 projector (which survives database outages and catches up from the WAL), and a WebSocket market data feed that evicts slow consumers without stalling healthy subscribers.
+
+---
+
+## Glossary
+
+| Term | Plain meaning |
+| --- | --- |
+| **Order book** | The waiting buy orders (bids) and sell orders (asks) for one symbol. |
+| **Limit / market order** | A limit order sets a price limit and can rest on the book. A market order takes the best available prices now; any unfilled remainder is cancelled. |
+| **Price-time priority** | Better price goes first; at the same price, the earlier order goes first. |
+| **Tick** | The smallest price unit. Prices are whole numbers of ticks, never decimals. |
+| **WAL (write-ahead log)** | An append-only file where every command is saved before it is matched. Replaying it rebuilds the state. |
+| **`fsync`** | An OS call that forces written data onto the disk. Without it, data may only be in memory and can be lost on power failure. |
+| **Replay** | Re-reading the WAL at startup to rebuild the books. |
+| **Idempotent retry** | Sending the same order again with the same `clientOrderId` returns the original result instead of creating a second order. |
+| **Seqlock** | A reader/writer trick: the writer bumps a version number before and after an update, and readers retry if it changed, so they never see a half-applied update. |
+| **Backpressure** | When the input queue is full, the API answers `503` instead of accepting more work. |
+| **Projector** | The background worker that copies results into PostgreSQL. |
 
 ---
 
