@@ -1,5 +1,17 @@
 # Order Matching Engine
 
+A single-server Java 21 **stock-exchange-style order matching engine**: it takes buy and sell orders over REST, matches them by **price, then arrival time**, and writes every command to a log so the exact same state can be rebuilt after a crash.
+
+> **New here? Read in this order:** [What is this?](#what-is-this) → [Quick start](#quick-start) → [Try it](#try-it) → [How an order flows](#how-an-order-flows) → [Architecture](#architecture) → [API](#rest--websocket-api) → [Design rules](#design-rules) → [Durability and failure modes](#durability-and-failure-modes) → [Tests](#run-the-tests) → [Benchmarks](#benchmarks-profiling--optimization). The sections go from easy to detailed.
+
+## What is this?
+
+- A **buy order** says "I'll pay up to this price". A **sell order** says "I'll accept at least this price".
+- When a buy price is at or above a sell price, they **match** and a trade happens. If several orders have the same price, the one that arrived first goes first (**price-time priority**).
+- Each symbol (e.g. `AAPL`) has its own **order book**: the list of waiting buy and sell orders.
+- Every incoming order is first **written to a log (WAL)**, then matched by **one thread**. After a crash, replaying the log rebuilds the same books.
+- PostgreSQL and the WebSocket feed receive copies of the results **asynchronously**, so a slow database never slows matching.
+
 ## Problem Statement
 
 Financial exchanges and trading venues must match concurrent buy and sell orders under strict **price-time priority (FIFO)** while guaranteeing deterministic execution, crash recoverability, and predictable tail latency. Traditional multi-threaded or database-backed order handling breaks down under load: lock contention across shared price levels stalls throughput, synchronous database or network I/O on the matching path inflates latency and couples availability to external systems, client retries risk double execution, and mid-write process crashes corrupt in-memory state.
@@ -12,97 +24,23 @@ This engine solves that problem on a single Java 21 server by isolating a **100%
 
 ---
 
-## Scope
+## Quick start
+### Prerequisites
 
-| In Scope | Out of Scope |
-| --- | --- |
-| Limit and market orders, O(1) cancel | Kafka, microservices, Redis |
-| One order book per symbol, price-time priority (FIFO) | User accounts, authentication, multi-node clustering |
-| Binary WAL journal with CRC32 checksums, deterministic replay, JMH + load benchmarks | Kernel-bypass / co-located HFT hardware claims |
+- Java 21 (`openjdk 21+`)
+- Maven 3.9+
+- Docker (for PostgreSQL 18 via Docker Compose and Testcontainers integration tests)
 
----
+### Start PostgreSQL 18 & Run the Server
 
-## Architecture
-
-```mermaid
-flowchart TD
-    U[Client] --> A[REST Controller]
-    A --> G[CommandGateway + Bounded Queue]
-    G --> S[Sequencer + Binary WAL Journal]
-    S --> M[Single Matching Thread]
-    M --> O[Outbound Queue]
-    O --> D[Outbound Dispatcher + Lock-Free ReadModel]
-    D --> A
-    A --> U
-    D --> P[(PostgreSQL 18 Async Projector)]
-    D --> W[WebSocket Feed /ws/market-data]
+```bash
+docker compose up -d
+mvn spring-boot:run
 ```
 
-### Design Rules
+> Note: Because HikariCP is configured with `initialization-fail-timeout: -1` and `PostgresProjector` initializes schema lazily on its background worker, the server boots and matches orders normally even if PostgreSQL is down at startup.
 
-1. **The matching thread never waits on the database or network.** All PostgreSQL writes and WebSocket broadcasts run asynchronously off bounded queues downstream of matching.
-2. **Prices are `long` integer ticks.** No floating-point or `BigDecimal` arithmetic on the hot path.
-3. **The matcher reads no clock and uses no randomness.** The sequencer stamps monotonic `seq` and `timestamp` before writing to the WAL; `orderId = seq` and `tradeId` is a deterministic counter inside `MatchingEngine`.
-4. **Every command is journaled before it is matched.** On restart, replaying the WAL rebuilds identical order books, trades, and idempotency results.
-5. **Idempotent `clientOrderId` handling.** A repeated submission with the same `clientOrderId` and identical parameters returns the original `MatchResult` (`duplicate: true`) without matching twice; the same ID with different parameters is rejected with `409 Conflict`. The cache is rebuilt during WAL replay.
-6. **Engine rules never rewrite history.** A change to what the engine accepts must not change how existing journal records replay. Input rules that only screen new requests (for example, rejecting `/` and `\\` in IDs) live in the API layer, not in the engine. If engine rules ever must change, a rules version has to be recorded in the journal first.
-7. **Pure-Java core.** `com.ome.core`, `com.ome.engine`, and `com.ome.journal` have zero Spring, Jakarta, or Jackson dependencies (enforced by `CoreArchitectureTest`).
-
-### Package Structure
-
-```text
-src/main/java/com/ome/
-├── core/        # Pure Java: OrderBook (TreeMap levels + intrusive FIFO doubly-linked lists + LongOrderMap)
-├── engine/      # CommandGateway, Sequencer, single-threaded MatchingEngine, ReadModel (seqlock-consistent book snapshots), EngineRuntime
-├── journal/     # Append-only FileChannel WAL with CRC32 framing, configurable FlushPolicy, tail truncation
-├── api/         # Spring Boot REST controllers, validation (400), backpressure (503), timeout (202)
-├── projection/  # Async PostgreSQL 18 projector (idempotent via projector_checkpoint.last_applied_seq + WAL catch-up)
-└── feed/        # WebSocket market data feed with per-client bounded queues & slow-client eviction
-```
-
-### End-to-End Order Lifecycle
-
-1. **Client submits order** — `POST /orders` (`clientOrderId`, `symbol`, `side`, `type`, `price`, `quantity`).
-2. **REST controller** — Validates input (`quantity > 0`, `price > 0` ticks for `LIMIT`, non-blank `symbol` and `clientOrderId`). Invalid payloads return `400 Bad Request`.
-3. **Command gateway** — Allocates a `requestId`, registers a `CompletableFuture<EngineOutput>`, and performs a non-blocking `offer()` into the bounded inbound queue. If full, immediately returns `503 Service Unavailable`.
-4. **Sequencer + WAL journal (single thread)** — Drains a batch (up to `max-batch-size`), stamps monotonic `seq` and `timestamp`, encodes binary frames `[length (4B) | seq (8B) | timestamp (8B) | type (1B) | payload | CRC32 (4B)]`, and flushes according to `FlushPolicy` **before** forwarding commands to the matcher.
-5. **Matching thread (single thread)** — Checks the `clientOrderId` idempotency cache, matches across opposite price levels by **price, then time (FIFO)** at the passive resting order's price, rests unfilled `LIMIT` quantity, and cancels unfilled `MARKET` quantity.
-6. **Outbound dispatcher** — Updates the non-blocking `ReadModel` first (so `GET /orders/{clientOrderId}` and `GET /books/{symbol}` reflect writes immediately), completes the HTTP `CompletableFuture` second, and fans out non-blocking `offer()` calls to the PostgreSQL projector and WebSocket feed third. If the HTTP wait exceeds `ome.api.request-timeout-ms`, the API returns `202 Accepted` with `statusUrl: /orders/{clientOrderId}`.
-
-#### Worked Matching Example
-
-| Incoming `BUY 100 @ 10006` | Trades Emitted | Book State Afterwards |
-| --- | --- | --- |
-| Best ask: `40 @ 10005` | `40 @ 10005` | Ask level `10005` removed |
-| Next ask: `30 @ 10006` | `30 @ 10006` | Ask level `10006` removed |
-| `30` remaining unfilled | None | `BUY 30 @ 10006` rests (`PARTIALLY_FILLED`) |
-
----
-
-## Disk Flush Policy
-
-Configured via `ome.flush-policy` in `src/main/resources/application.yml` (default: `FSYNC_EVERY_BATCH`):
-
-| Policy | Mechanism | Tradeoff & Crash-Loss Window |
-| --- | --- | --- |
-| `FSYNC_EVERY_BATCH` *(default)* | `FileChannel.force(false)` once per drained batch of queued commands (up to 256 records) **before** handing the batch to the matcher | Amortizes disk `fsync` latency across concurrent requests. Every matched/acknowledged order is already on disk; only requests not yet drained from the in-memory inbound queue can be lost on power cut. |
-| `FSYNC_EVERY_COMMAND` | `FileChannel.force(false)` on every individual WAL record prior to matching | Strongest single-record durability boundary; throughput is strictly capped by storage `fsync` latency (~4 ms/op on cloud block storage). |
-| `NO_FSYNC` | Writes frames to the OS page cache without calling `force()` | Highest throughput (useful for benchmarking matching + serialization overhead). Survives JVM `SIGKILL` if the OS remains up, but recent page-cache writes may be lost on kernel panic or sudden power loss. |
-
----
-
-## REST & WebSocket API
-
-| Endpoint | Purpose | Status Codes & Behavior |
-| --- | --- | --- |
-| `POST /orders` | Submit a `LIMIT` or `MARKET` order | `201` accepted/matched (`ACCEPTED`, `PARTIALLY_FILLED`, `FILLED`), `200` market remainder cancelled/rejected, `202` timeout (poll `statusUrl`), `400` bad input (including quantity/price caps and control characters), `409` reused `clientOrderId` with differing parameters, `503` inbound queue full or engine halted |
-| `DELETE /orders/{orderId}` | Cancel a resting limit order | `200` cancelled in O(1) (prunes empty price level), `404` unknown or already filled/cancelled, `400` invalid ID, `202` timeout, `503` queue full or engine halted |
-| `GET /orders/{clientOrderId}` | Query order status and fills | `200` current order state & trade list from `ReadModel`, `404` unknown `clientOrderId` |
-| `GET /books/{symbol}` | Non-blocking order book snapshot | `200` aggregated bids (descending) and asks (ascending) without locking or touching the matcher thread |
-| `GET /health` | Pipeline and projector health check | `200` (`UP`) when sequencer, matcher, and outbound threads are alive; `503` (`DOWN`) if any pipeline thread halted |
-| `WS /ws/market-data` | Live trades & level deltas (`?symbol=AAPL` optional) | Streams `TRADE` and `BOOK_DELTA` JSON frames; per-client bounded queue drops slow consumers with WebSocket close code `1008` (`POLICY_VIOLATION`) |
-
-### Example Requests
+## Try it
 
 ```bash
 # Place a resting ask: SELL 40 AAPL @ 10005 ticks
@@ -127,43 +65,117 @@ curl -s -X DELETE http://localhost:8080/orders/2
 
 ---
 
-## Running Locally & Testing
+## How an order flows
 
-### Prerequisites
+1. **Client submits order** — `POST /orders` (`clientOrderId`, `symbol`, `side`, `type`, `price`, `quantity`).
+2. **REST controller** — Validates input (`quantity > 0`, `price > 0` ticks for `LIMIT`, non-blank `symbol` and `clientOrderId`). Invalid payloads return `400 Bad Request`.
+3. **Command gateway** — Allocates a `requestId`, registers a `CompletableFuture<EngineOutput>`, and performs a non-blocking `offer()` into the bounded inbound queue. If full, immediately returns `503 Service Unavailable`.
+4. **Sequencer + WAL journal (single thread)** — Drains a batch (up to `max-batch-size`), stamps monotonic `seq` and `timestamp`, encodes binary frames `[length (4B) | seq (8B) | timestamp (8B) | type (1B) | payload | CRC32 (4B)]`, and flushes according to `FlushPolicy` **before** forwarding commands to the matcher.
+5. **Matching thread (single thread)** — Checks the `clientOrderId` idempotency cache, matches across opposite price levels by **price, then time (FIFO)** at the passive resting order's price, rests unfilled `LIMIT` quantity, and cancels unfilled `MARKET` quantity.
+6. **Outbound dispatcher** — Updates the non-blocking `ReadModel` first (so `GET /orders/{clientOrderId}` and `GET /books/{symbol}` reflect writes immediately), completes the HTTP `CompletableFuture` second, and fans out non-blocking `offer()` calls to the PostgreSQL projector and WebSocket feed third. If the HTTP wait exceeds `ome.api.request-timeout-ms`, the API returns `202 Accepted` with `statusUrl: /orders/{clientOrderId}`.
 
-- Java 21 (`openjdk 21+`)
-- Maven 3.9+
-- Docker (for PostgreSQL 18 via Docker Compose and Testcontainers integration tests)
+#### Worked Matching Example
 
-### Start PostgreSQL 18 & Run the Server
+| Incoming `BUY 100 @ 10006` | Trades Emitted | Book State Afterwards |
+| --- | --- | --- |
+| Best ask: `40 @ 10005` | `40 @ 10005` | Ask level `10005` removed |
+| Next ask: `30 @ 10006` | `30 @ 10006` | Ask level `10006` removed |
+| `30` remaining unfilled | None | `BUY 30 @ 10006` rests (`PARTIALLY_FILLED`) |
 
-```bash
-docker compose up -d
-mvn spring-boot:run
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    U[Client] --> A[REST Controller]
+    A --> G[CommandGateway + Bounded Queue]
+    G --> S[Sequencer + Binary WAL Journal]
+    S --> M[Single Matching Thread]
+    M --> O[Outbound Queue]
+    O --> D[Outbound Dispatcher + ReadModel]
+    D --> A
+    A --> U
+    D --> P[(PostgreSQL 18 Async Projector)]
+    D --> W[WebSocket Feed /ws/market-data]
 ```
 
-> Note: Because HikariCP is configured with `initialization-fail-timeout: -1` and `PostgresProjector` initializes schema lazily on its background worker, the server boots and matches orders normally even if PostgreSQL is down at startup.
+### Package Structure
 
-### Run Unit & Integration Tests
+```text
+src/main/java/com/ome/
+├── core/        # Pure Java: OrderBook (TreeMap levels + intrusive FIFO doubly-linked lists + LongOrderMap)
+├── engine/      # CommandGateway, Sequencer, single-threaded MatchingEngine, ReadModel (seqlock-consistent book snapshots), EngineRuntime
+├── journal/     # Append-only FileChannel WAL with CRC32 framing, configurable FlushPolicy, tail truncation
+├── api/         # Spring Boot REST controllers, validation (400), backpressure (503), timeout (202)
+├── projection/  # Async PostgreSQL 18 projector (idempotent via projector_checkpoint.last_applied_seq + WAL catch-up)
+└── feed/        # WebSocket market data feed with per-client bounded queues & slow-client eviction
+```
+
+---
+
+## REST & WebSocket API
+
+| Endpoint | Purpose | Status Codes & Behavior |
+| --- | --- | --- |
+| `POST /orders` | Submit a `LIMIT` or `MARKET` order | `201` accepted/matched (`ACCEPTED`, `PARTIALLY_FILLED`, `FILLED`), `200` market remainder cancelled/rejected, `202` timeout (poll `statusUrl`), `400` bad input (including quantity/price caps and control characters), `409` reused `clientOrderId` with differing parameters, `503` inbound queue full or engine halted |
+| `DELETE /orders/{orderId}` | Cancel a resting limit order | `200` cancelled in O(1) (prunes empty price level), `404` unknown or already filled/cancelled, `400` invalid ID, `202` timeout, `503` queue full or engine halted |
+| `GET /orders/{clientOrderId}` | Query order status and fills | `200` current order state & trade list from `ReadModel`, `404` unknown `clientOrderId` |
+| `GET /books/{symbol}` | Non-blocking order book snapshot | `200` aggregated bids (descending) and asks (ascending) read from the in-memory `ReadModel`; never touches the matcher thread |
+| `GET /health` | Pipeline and projector health check | `200` (`UP`) when sequencer, matcher, and outbound threads are alive; `503` (`DOWN`) if any pipeline thread halted |
+| `WS /ws/market-data` | Live trades & level deltas (`?symbol=AAPL` optional) | Streams `TRADE` and `BOOK_DELTA` JSON frames; per-client bounded queue drops slow consumers with WebSocket close code `1008` (`POLICY_VIOLATION`) |
+
+---
+
+## Design Rules
+
+1. **The matching thread never waits on the database or network.** All PostgreSQL writes and WebSocket broadcasts run asynchronously off bounded queues downstream of matching.
+2. **Prices are `long` integer ticks.** No floating-point or `BigDecimal` arithmetic on the hot path.
+3. **The matcher reads no clock and uses no randomness.** The sequencer stamps monotonic `seq` and `timestamp` before writing to the WAL; `orderId = seq` and `tradeId` is a deterministic counter inside `MatchingEngine`.
+4. **Every command is journaled before it is matched.** On restart, replaying the WAL rebuilds identical order books, trades, and idempotency results.
+5. **Idempotent `clientOrderId` handling.** A repeated submission with the same `clientOrderId` and identical parameters returns the original `MatchResult` (`duplicate: true`) without matching twice; the same ID with different parameters is rejected with `409 Conflict`. The cache is rebuilt during WAL replay.
+6. **Engine rules never rewrite history.** A change to what the engine accepts must not change how existing journal records replay. Input rules that only screen new requests (for example, rejecting `/` and `\\` in IDs) live in the API layer, not in the engine. If engine rules ever must change, a rules version has to be recorded in the journal first.
+7. **Pure-Java core.** `com.ome.core`, `com.ome.engine`, and `com.ome.journal` have zero Spring, Jakarta, or Jackson dependencies (enforced by `CoreArchitectureTest`).
+
+---
+
+## Durability and failure modes
+
+### Disk flush policy
+
+Configured via `ome.flush-policy` in `src/main/resources/application.yml` (default: `FSYNC_EVERY_BATCH`):
+
+| Policy | Mechanism | Tradeoff & Crash-Loss Window |
+| --- | --- | --- |
+| `FSYNC_EVERY_BATCH` *(default)* | `FileChannel.force(false)` once per drained batch of queued commands (up to 256 records) **before** handing the batch to the matcher | Amortizes disk `fsync` latency across concurrent requests. Every matched/acknowledged order is already on disk; only requests not yet drained from the in-memory inbound queue can be lost on power cut. |
+| `FSYNC_EVERY_COMMAND` | `FileChannel.force(false)` on every individual WAL record prior to matching | Strongest single-record durability boundary; throughput is strictly capped by storage `fsync` latency (~4 ms/op on cloud block storage). |
+| `NO_FSYNC` | Writes frames to the OS page cache without calling `force()` | Highest throughput (useful for benchmarking matching + serialization overhead). Survives JVM `SIGKILL` if the OS remains up, but recent page-cache writes may be lost on kernel panic or sudden power loss. |
+
+### Failure modes & known limits
+
+| Failure / Limit | System Behavior |
+| --- | --- |
+| **Process crash (`SIGKILL`)** | On startup, `EngineRuntime` replays the binary WAL to deterministically rebuild all order books, resting order IDs, `ReadModel` views, and the `clientOrderId` idempotency cache. |
+| **Incomplete trailing WAL record vs. mid-file corruption** | `BinaryJournal.replay` truncates **only** an incomplete or corrupted final trailing record at EOF (`FileChannel.truncate(validBytes)` + `force(true)`). On mid-file corruption or an invalid frame header, replay throws `JournalCorruptionException`, refuses to start, and leaves the WAL file completely untouched. |
+| **Fatal pipeline thread failure (sequencer / matcher / outbound)** | `EngineRuntime` immediately stops accepting commands, fails all in-flight futures with `EngineUnavailableException` (`503 Service Unavailable`), halts sibling pipeline threads, and reports `DOWN` (`503`) on `GET /health`. |
+| **Client retries or reuses `clientOrderId`** | An identical retry returns the original `MatchResult` (`duplicate: true`) without matching twice. Reusing an existing `clientOrderId` with different symbol, side, type, price, or quantity is rejected with HTTP `409 Conflict` without modifying the original order. |
+| **PostgreSQL is down (at boot or mid-run)** | Matching, journaling, REST queries, and WebSocket streaming continue unaffected. `PostgresProjector` backs off and replays missed records from the WAL via a separate read-only `FileChannel`, skipping any `seq <= projector_checkpoint.last_applied_seq`. If the WAL's max sequence is behind the database checkpoint (e.g., deleted WAL), the projector refuses to silently skip new orders and reports unhealthy. |
+| **WebSocket broadcast queue full** | The shared broadcast queue drops events and only increments a counter. Subscribers are not notified and receive no gap marker, so their locally built books can silently diverge; reconnect or re-fetch `GET /books/{symbol}` to resync. |
+| **Acknowledged but torn final WAL record** | A damaged final record is truncated even if it was acknowledged (e.g. under `NO_FSYNC` after power loss). |
+| **Zero-filled WAL tail (power loss on some filesystems)** | Treated as corruption: startup fails closed. An operator must back up the WAL, verify the tail is all zero, and truncate manually; not automated. |
+| **Slow WebSocket consumer** | Each WebSocket client has a bounded outbound queue (`ome.feed.client-queue-capacity`, default `1024`). Overflow evicts only that client asynchronously with close status `1008 POLICY_VIOLATION`. |
+| **Power cut before disk flush** | Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, any order that has entered the matcher or returned `200`/`201` was already `fsync`ed; in-flight orders not yet drained by the sequencer (or page-cache writes under `NO_FSYNC`) can be lost. |
+| **Known architectural limits** | 1. **Single-JVM memory ceiling:** Open resting orders and the `clientOrderId` idempotency map reside in heap; long-running deployments would need periodic book snapshotting, WAL log compaction/rotation, and TTL eviction on the idempotency cache.<br>2. **Single matching thread:** Eliminates lock contention and preserves global ordering across symbols, at the cost of bounding CPU matching capacity to one core.<br>3. **No TLS, authentication, or user accounts:** Designed strictly as an internal/local single-node engine prototype. |
+
+---
+
+## Run the tests
 
 ```bash
 mvn test
 ```
 
 Covers pure-Java architecture boundaries, FIFO/partial-fill/cancel/market matching, 16-thread concurrent order conservation, WAL CRC32 tail truncation, real `SIGKILL` subprocess crash-and-replay verification, HTTP `400`/`202`/`503`/idempotency behavior, slow WebSocket consumer eviction, and Testcontainers `postgres:18-alpine` container pause/unpause outage recovery.
-
-### Run JMH Microbenchmarks & Multi-Threaded Load Test
-
-```bash
-mvn -B test-compile dependency:build-classpath -Dmdep.outputFile=target/test-cp.txt -DincludeScope=test
-CP="target/test-classes:target/classes:$(cat target/test-cp.txt)"
-
-# Run JMH microbenchmarks with GC profiler
-java -cp "$CP" org.openjdk.jmh.Main "com.ome.benchmark.*Benchmark" -bm thrpt -tu s -wi 3 -w 2s -i 5 -r 2s -f 1 -prof gc
-
-# Run end-to-end pipeline + HTTP load test (p50 / p95 / p99 / p99.9)
-java -cp "$CP" com.ome.benchmark.LoadTestRunner
-```
 
 ---
 
@@ -233,20 +245,25 @@ Measured end-to-end from caller submission (`CompletableFuture` enqueue or HTTP 
 
 *Single run each on a 4-vCPU KVM guest, measured at commit `6326f1a` (after the `ReadModel` and validation changes). Closed-loop clients: with `FSYNC_EVERY_BATCH`, throughput rises with concurrency (5.9k at 64, 19k at 256, 41.5k at 1,024 clients) because more commands share each `fsync`; latency rises too. Tail latency under fsync policies is dominated by virtualized storage `fsync` jitter. Results are single runs, not averaged.*
 
+### Reproduce the benchmarks
+
+```bash
+mvn -B test-compile dependency:build-classpath -Dmdep.outputFile=target/test-cp.txt -DincludeScope=test
+CP="target/test-classes:target/classes:$(cat target/test-cp.txt)"
+
+# Run JMH microbenchmarks with GC profiler
+java -cp "$CP" org.openjdk.jmh.Main "com.ome.benchmark.*Benchmark" -bm thrpt -tu s -wi 3 -w 2s -i 5 -r 2s -f 1 -prof gc
+
+# Run end-to-end pipeline + HTTP load test (p50 / p95 / p99 / p99.9)
+java -cp "$CP" com.ome.benchmark.LoadTestRunner
+```
+
 ---
 
-## Failure Modes & Known Limits
+## Scope
 
-| Failure / Limit | System Behavior |
+| In Scope | Out of Scope |
 | --- | --- |
-| **Process crash (`SIGKILL`)** | On startup, `EngineRuntime` replays the binary WAL to deterministically rebuild all order books, resting order IDs, `ReadModel` views, and the `clientOrderId` idempotency cache. |
-| **Incomplete trailing WAL record vs. mid-file corruption** | `BinaryJournal.replay` truncates **only** an incomplete or corrupted final trailing record at EOF (`FileChannel.truncate(validBytes)` + `force(true)`). On mid-file corruption or an invalid frame header, replay throws `JournalCorruptionException`, refuses to start, and leaves the WAL file completely untouched. |
-| **Fatal pipeline thread failure (sequencer / matcher / outbound)** | `EngineRuntime` immediately stops accepting commands, fails all in-flight futures with `EngineUnavailableException` (`503 Service Unavailable`), halts sibling pipeline threads, and reports `DOWN` (`503`) on `GET /health`. |
-| **Client retries or reuses `clientOrderId`** | An identical retry returns the original `MatchResult` (`duplicate: true`) without matching twice. Reusing an existing `clientOrderId` with different symbol, side, type, price, or quantity is rejected with HTTP `409 Conflict` without modifying the original order. |
-| **PostgreSQL is down (at boot or mid-run)** | Matching, journaling, REST queries, and WebSocket streaming continue unaffected. `PostgresProjector` backs off and replays missed records from the WAL via a separate read-only `FileChannel`, skipping any `seq <= projector_checkpoint.last_applied_seq`. If the WAL's max sequence is behind the database checkpoint (e.g., deleted WAL), the projector refuses to silently skip new orders and reports unhealthy. |
-| **WebSocket broadcast queue full** | The shared broadcast queue drops events and only increments a counter. Subscribers are not notified and receive no gap marker, so their locally built books can silently diverge; reconnect or re-fetch `GET /books/{symbol}` to resync. |
-| **Acknowledged but torn final WAL record** | A damaged final record is truncated even if it was acknowledged (e.g. under `NO_FSYNC` after power loss). |
-| **Zero-filled WAL tail (power loss on some filesystems)** | Treated as corruption: startup fails closed. An operator must back up the WAL, verify the tail is all zero, and truncate manually; not automated. |
-| **Slow WebSocket consumer** | Each WebSocket client has a bounded outbound queue (`ome.feed.client-queue-capacity`, default `1024`). Overflow evicts only that client asynchronously with close status `1008 POLICY_VIOLATION`. |
-| **Power cut before disk flush** | Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, any order that has entered the matcher or returned `200`/`201` was already `fsync`ed; in-flight orders not yet drained by the sequencer (or page-cache writes under `NO_FSYNC`) can be lost. |
-| **Known architectural limits** | 1. **Single-JVM memory ceiling:** Open resting orders and the `clientOrderId` idempotency map reside in heap; long-running deployments would need periodic book snapshotting, WAL log compaction/rotation, and TTL eviction on the idempotency cache.<br>2. **Single matching thread:** Eliminates lock contention and preserves global ordering across symbols, at the cost of bounding CPU matching capacity to one core.<br>3. **No TLS, authentication, or user accounts:** Designed strictly as an internal/local single-node engine prototype. |
+| Limit and market orders, O(1) cancel | Kafka, microservices, Redis |
+| One order book per symbol, price-time priority (FIFO) | User accounts, authentication, multi-node clustering |
+| Binary WAL journal with CRC32 checksums, deterministic replay, JMH + load benchmarks | Kernel-bypass / co-located HFT hardware claims |
