@@ -1,17 +1,18 @@
 package com.ome.engine;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.ome.core.LevelDelta;
-import com.ome.core.OrderLimits;
+import com.ome.core.OrderType;
 import com.ome.core.Side;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class ReadModelConsistencyTest {
 
@@ -62,10 +63,18 @@ class ReadModelConsistencyTest {
     }
 
     @Test
-    void identifiersRejectPathSeparators() {
-        assertNotNull(OrderLimits.validateIdentifier("a/b", "clientOrderId", 64));
-        assertNotNull(OrderLimits.validateIdentifier("a\\b", "clientOrderId", 64));
-        assertNull(OrderLimits.validateIdentifier("a-b_1", "clientOrderId", 64));
-        assertFalse(false);
+    void orderWithSlashesSurvivesRestartBecauseEngineRulesDoNotRewriteReplay(@TempDir Path dir) throws Exception {
+        Path wal = dir.resolve("slash.wal");
+        try (EngineRuntime rt = new EngineRuntime(EngineConfig.defaults(wal))) {
+            rt.start();
+            rt.gateway().submitOrder("desk/1", "BTC/USD", Side.BUY, OrderType.LIMIT, 100, 5)
+                    .get(5, TimeUnit.SECONDS);
+        }
+        try (EngineRuntime rt = new EngineRuntime(EngineConfig.defaults(wal))) {
+            rt.start();
+            var book = rt.readModel().getBookSnapshot("BTC/USD");
+            assertFalse(book.bids().isEmpty(), "replayed order must still rest on the book");
+            assertTrue(book.bids().get(0).totalQuantity() == 5);
+        }
     }
 }

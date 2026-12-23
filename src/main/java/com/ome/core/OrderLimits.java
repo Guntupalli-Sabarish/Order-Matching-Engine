@@ -26,9 +26,6 @@ public final class OrderLimits {
             if (ch < 0x20 || ch == 0x7F) {
                 return fieldName + " must not contain control or NUL characters";
             }
-            if (ch == '/' || ch == '\\') {
-                return fieldName + " must not contain '/' or '\\'";
-            }
         }
         return null;
     }

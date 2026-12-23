@@ -45,7 +45,8 @@ flowchart TD
 3. **The matcher reads no clock and uses no randomness.** The sequencer stamps monotonic `seq` and `timestamp` before writing to the WAL; `orderId = seq` and `tradeId` is a deterministic counter inside `MatchingEngine`.
 4. **Every command is journaled before it is matched.** On restart, replaying the WAL rebuilds identical order books, trades, and idempotency results.
 5. **Idempotent `clientOrderId` handling.** A repeated submission with the same `clientOrderId` and identical parameters returns the original `MatchResult` (`duplicate: true`) without matching twice; the same ID with different parameters is rejected with `409 Conflict`. The cache is rebuilt during WAL replay.
-6. **Pure-Java core.** `com.ome.core`, `com.ome.engine`, and `com.ome.journal` have zero Spring, Jakarta, or Jackson dependencies (enforced by `CoreArchitectureTest`).
+6. **Engine rules never rewrite history.** A change to what the engine accepts must not change how existing journal records replay. Input rules that only screen new requests (for example, rejecting `/` and `\\` in IDs) live in the API layer, not in the engine. If engine rules ever must change, a rules version has to be recorded in the journal first.
+7. **Pure-Java core.** `com.ome.core`, `com.ome.engine`, and `com.ome.journal` have zero Spring, Jakarta, or Jackson dependencies (enforced by `CoreArchitectureTest`).
 
 ### Package Structure
 

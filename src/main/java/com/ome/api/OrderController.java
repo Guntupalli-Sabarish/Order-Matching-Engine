@@ -169,6 +169,9 @@ public class OrderController {
 
     private static String validateIdentifier(String value, String field, int maxLength) {
         String err = OrderLimits.validateIdentifier(value, field, maxLength);
+        if (err == null && value.indexOf('/') >= 0 || err == null && value.indexOf('\\') >= 0) {
+            err = field + " must not contain '/' or '\\'";
+        }
         if (err != null) {
             throw new IllegalArgumentException(err);
         }
