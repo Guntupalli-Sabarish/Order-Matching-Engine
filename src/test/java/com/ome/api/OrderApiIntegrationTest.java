@@ -162,5 +162,41 @@ class OrderApiIntegrationTest {
                 new HttpEntity<>("{\"side\":\"INVALID\"}", headers),
                 ErrorResponse.class);
         assertEquals(HttpStatus.BAD_REQUEST, malformed.getStatusCode());
+
+        // Quantity / price caps and NUL/control characters return 400
+        assertEquals(HttpStatus.BAD_REQUEST, restTemplate.postForEntity(
+                "/orders",
+                new SubmitOrderRequest("huge-qty", "AAPL", Side.SELL, OrderType.LIMIT, 100L, Long.MAX_VALUE),
+                ErrorResponse.class).getStatusCode());
+
+        assertEquals(HttpStatus.BAD_REQUEST, restTemplate.postForEntity(
+                "/orders",
+                new SubmitOrderRequest("huge-price", "AAPL", Side.SELL, OrderType.LIMIT, Long.MAX_VALUE, 10L),
+                ErrorResponse.class).getStatusCode());
+
+        assertEquals(HttpStatus.BAD_REQUEST, restTemplate.postForEntity(
+                "/orders",
+                new SubmitOrderRequest("bad\u0000id", "AAPL", Side.BUY, OrderType.LIMIT, 100L, 10L),
+                ErrorResponse.class).getStatusCode());
+    }
+
+    @Test
+    void reusedClientOrderIdWithDifferentParametersReturns409AndHealthIsUp() {
+        ResponseEntity<Map> health = restTemplate.getForEntity("/health", Map.class);
+        assertEquals(HttpStatus.OK, health.getStatusCode());
+        assertEquals("UP", health.getBody().get("status"));
+
+        ResponseEntity<OrderResponse> first = restTemplate.postForEntity(
+                "/orders",
+                new SubmitOrderRequest("conflict-id-1", "GOOG", Side.BUY, OrderType.LIMIT, 10L, 5L),
+                OrderResponse.class);
+        assertEquals(HttpStatus.CREATED, first.getStatusCode());
+
+        ResponseEntity<ErrorResponse> conflict = restTemplate.postForEntity(
+                "/orders",
+                new SubmitOrderRequest("conflict-id-1", "GOOG", Side.SELL, OrderType.LIMIT, 99L, 500L),
+                ErrorResponse.class);
+        assertEquals(HttpStatus.CONFLICT, conflict.getStatusCode());
+        assertEquals("CLIENT_ORDER_ID_CONFLICT", conflict.getBody().error());
     }
 }

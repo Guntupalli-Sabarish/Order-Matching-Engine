@@ -47,6 +47,34 @@ public record MatchResult(
                 true);
     }
 
+    public static final String CLIENT_ORDER_ID_CONFLICT = "CLIENT_ORDER_ID_CONFLICT";
+
+    public boolean isConflict() {
+        return status == OrderStatus.REJECTED && CLIENT_ORDER_ID_CONFLICT.equals(rejectReason);
+    }
+
+    public static MatchResult conflict(
+            long seq,
+            String clientOrderId,
+            String symbol,
+            Side side,
+            OrderType type,
+            long price,
+            long quantity,
+            long timestamp) {
+        return rejected(
+                seq,
+                seq,
+                clientOrderId,
+                symbol,
+                side,
+                type,
+                price,
+                quantity,
+                timestamp,
+                CLIENT_ORDER_ID_CONFLICT);
+    }
+
     public static MatchResult rejected(
             long seq,
             long orderId,

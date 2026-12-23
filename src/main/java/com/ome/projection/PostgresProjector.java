@@ -9,6 +9,7 @@ import com.ome.engine.EngineEvent;
 import com.ome.engine.EngineOutput;
 import com.ome.engine.MatchingEngine;
 import com.ome.journal.BinaryJournal;
+import com.ome.journal.ReplayStats;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.io.Closeable;
@@ -212,7 +213,7 @@ public class PostgresProjector implements EngineOutputListener, Closeable {
         List<EngineOutput> pending = new ArrayList<>(batchSize);
         SQLException[] failure = new SQLException[1];
 
-        BinaryJournal.replayReadOnly(journalPath, record -> {
+        ReplayStats stats = BinaryJournal.replayReadOnly(journalPath, record -> {
             if (failure[0] != null) {
                 return;
             }
@@ -234,6 +235,11 @@ public class PostgresProjector implements EngineOutputListener, Closeable {
 
         if (failure[0] != null) {
             throw failure[0];
+        }
+        if (dbCheckpoint > stats.lastSeq()) {
+            throw new IllegalStateException(
+                    "Journal sequence (" + stats.lastSeq() + ") is behind PostgreSQL checkpoint ("
+                            + dbCheckpoint + "); journal may have been deleted or reset. Refusing to skip new orders.");
         }
         if (!pending.isEmpty()) {
             applyTransaction(pending);
@@ -304,6 +310,9 @@ public class PostgresProjector implements EngineOutputListener, Closeable {
                     }
                     if (output.isSubmit()) {
                         MatchResult mr = output.matchResult();
+                        if (mr.isConflict()) {
+                            continue;
+                        }
                         insertOrder.setLong(1, mr.orderId());
                         insertOrder.setString(2, mr.clientOrderId());
                         insertOrder.setString(3, mr.symbol());

@@ -2,12 +2,14 @@ package com.ome.api;
 
 import com.ome.core.CancelResult;
 import com.ome.core.MatchResult;
-import com.ome.core.OrderStatus;
+import com.ome.core.OrderLimits;
 import com.ome.core.OrderType;
 import com.ome.engine.EngineOutput;
 import com.ome.engine.EngineRuntime;
+import com.ome.engine.EngineUnavailableException;
 import com.ome.engine.OrderStateView;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -23,7 +25,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.util.UriUtils;
-import java.nio.charset.StandardCharsets;
 
 @RestController
 @RequestMapping("/orders")
@@ -39,25 +40,37 @@ public class OrderController {
 
     @PostMapping
     public ResponseEntity<?> submitOrder(@RequestBody SubmitOrderRequest request) {
-        String clientOrderId = validateNonBlank(request.clientOrderId(), "clientOrderId", 128);
-        String symbol = validateNonBlank(request.symbol(), "symbol", 32).toUpperCase(Locale.ROOT);
+        String clientOrderId = validateIdentifier(
+                request.clientOrderId(), "clientOrderId", OrderLimits.MAX_CLIENT_ORDER_ID_LENGTH);
+        String symbol = validateIdentifier(
+                request.symbol(), "symbol", OrderLimits.MAX_SYMBOL_LENGTH).toUpperCase(Locale.ROOT);
         if (request.side() == null) {
             throw new IllegalArgumentException("side must be BUY or SELL");
         }
         if (request.type() == null) {
             throw new IllegalArgumentException("type must be LIMIT or MARKET");
         }
-        if (request.quantity() == null || request.quantity() <= 0) {
-            throw new IllegalArgumentException("quantity must be > 0");
+        if (request.quantity() == null) {
+            throw new IllegalArgumentException("quantity must be between 1 and " + OrderLimits.MAX_QUANTITY);
         }
+        String qtyErr = OrderLimits.validateQuantity(request.quantity());
+        if (qtyErr != null) {
+            throw new IllegalArgumentException(qtyErr);
+        }
+
         long price = 0L;
         if (request.type() == OrderType.LIMIT) {
-            if (request.price() == null || request.price() <= 0) {
-                throw new IllegalArgumentException("price must be > 0 ticks for LIMIT orders");
+            if (request.price() == null) {
+                throw new IllegalArgumentException(
+                        "price must be between 1 and " + OrderLimits.MAX_PRICE + " ticks for LIMIT orders");
+            }
+            String priceErr = OrderLimits.validateLimitPrice(request.price());
+            if (priceErr != null) {
+                throw new IllegalArgumentException(priceErr);
             }
             price = request.price();
-        } else if (request.price() != null && request.price() < 0) {
-            throw new IllegalArgumentException("price must not be negative");
+        } else if (request.price() != null && (request.price() < 0 || request.price() > OrderLimits.MAX_PRICE)) {
+            throw new IllegalArgumentException("price must be between 0 and " + OrderLimits.MAX_PRICE + " ticks");
         }
 
         CompletableFuture<EngineOutput> future = engineRuntime.gateway().submitOrder(
@@ -66,6 +79,12 @@ public class OrderController {
         try {
             EngineOutput output = future.get(requestTimeoutMs, TimeUnit.MILLISECONDS);
             MatchResult result = output.matchResult();
+            if (result.isConflict()) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body(new ErrorResponse(
+                                MatchResult.CLIENT_ORDER_ID_CONFLICT,
+                                "clientOrderId '" + clientOrderId + "' was already used with different order parameters"));
+            }
             OrderResponse body = OrderResponse.fromMatchResult(result);
             HttpStatus status = switch (result.status()) {
                 case ACCEPTED, PARTIALLY_FILLED, FILLED -> HttpStatus.CREATED;
@@ -89,8 +108,7 @@ public class OrderController {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(new ErrorResponse("INTERRUPTED", "Interrupted while waiting for matching result"));
         } catch (ExecutionException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(new ErrorResponse("ENGINE_ERROR", e.getCause().getMessage()));
+            return handleExecutionException(e);
         }
     }
 
@@ -121,32 +139,37 @@ public class OrderController {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(new ErrorResponse("INTERRUPTED", "Interrupted while waiting for cancel result"));
         } catch (ExecutionException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(new ErrorResponse("ENGINE_ERROR", e.getCause().getMessage()));
+            return handleExecutionException(e);
         }
     }
 
     @GetMapping("/{clientOrderId}")
     public ResponseEntity<?> getOrder(@PathVariable String clientOrderId) {
-        if (clientOrderId == null || clientOrderId.isBlank()) {
-            throw new IllegalArgumentException("clientOrderId must be non-blank");
-        }
-        OrderStateView view = engineRuntime.readModel().getOrder(clientOrderId);
+        String validated = validateIdentifier(
+                clientOrderId, "clientOrderId", OrderLimits.MAX_CLIENT_ORDER_ID_LENGTH);
+        OrderStateView view = engineRuntime.readModel().getOrder(validated);
         if (view == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body(new ErrorResponse("NOT_FOUND", "Order not found: " + clientOrderId));
+                    .body(new ErrorResponse("NOT_FOUND", "Order not found: " + validated));
         }
         return ResponseEntity.ok(OrderResponse.fromOrderState(view));
     }
 
-    private static String validateNonBlank(String value, String field, int maxLength) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException(field + " must be non-blank");
+    private static ResponseEntity<ErrorResponse> handleExecutionException(ExecutionException e) {
+        Throwable cause = e.getCause();
+        if (cause instanceof EngineUnavailableException) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new ErrorResponse("ENGINE_UNAVAILABLE", cause.getMessage()));
         }
-        String trimmed = value.trim();
-        if (trimmed.length() > maxLength) {
-            throw new IllegalArgumentException(field + " exceeds max length " + maxLength);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(new ErrorResponse("ENGINE_ERROR", cause != null ? cause.getMessage() : e.getMessage()));
+    }
+
+    private static String validateIdentifier(String value, String field, int maxLength) {
+        String err = OrderLimits.validateIdentifier(value, field, maxLength);
+        if (err != null) {
+            throw new IllegalArgumentException(err);
         }
-        return trimmed;
+        return value.trim();
     }
 }

@@ -94,10 +94,11 @@ Configured via `ome.flush-policy` in `src/main/resources/application.yml` (defau
 
 | Endpoint | Purpose | Status Codes & Behavior |
 | --- | --- | --- |
-| `POST /orders` | Submit a `LIMIT` or `MARKET` order | `201` accepted/matched (`ACCEPTED`, `PARTIALLY_FILLED`, `FILLED`), `200` market remainder cancelled/rejected, `202` timeout (poll `statusUrl`), `400` bad input, `503` inbound queue full |
-| `DELETE /orders/{orderId}` | Cancel a resting limit order | `200` cancelled in O(1) (prunes empty price level), `404` unknown or already filled/cancelled, `400` invalid ID, `202` timeout, `503` queue full |
+| `POST /orders` | Submit a `LIMIT` or `MARKET` order | `201` accepted/matched (`ACCEPTED`, `PARTIALLY_FILLED`, `FILLED`), `200` market remainder cancelled/rejected, `202` timeout (poll `statusUrl`), `400` bad input (including quantity/price caps and control characters), `409` reused `clientOrderId` with differing parameters, `503` inbound queue full or engine halted |
+| `DELETE /orders/{orderId}` | Cancel a resting limit order | `200` cancelled in O(1) (prunes empty price level), `404` unknown or already filled/cancelled, `400` invalid ID, `202` timeout, `503` queue full or engine halted |
 | `GET /orders/{clientOrderId}` | Query order status and fills | `200` current order state & trade list from `ReadModel`, `404` unknown `clientOrderId` |
 | `GET /books/{symbol}` | Non-blocking order book snapshot | `200` aggregated bids (descending) and asks (ascending) without locking or touching the matcher thread |
+| `GET /health` | Pipeline and projector health check | `200` (`UP`) when sequencer, matcher, and outbound threads are alive; `503` (`DOWN`) if any pipeline thread halted |
 | `WS /ws/market-data` | Live trades & level deltas (`?symbol=AAPL` optional) | Streams `TRADE` and `BOOK_DELTA` JSON frames; per-client bounded queue drops slow consumers with WebSocket close code `1008` (`POLICY_VIOLATION`) |
 
 ### Example Requests
@@ -227,7 +228,7 @@ Measured end-to-end from caller submission (`CompletableFuture` enqueue or HTTP 
 | Engine pipeline (`FSYNC_EVERY_COMMAND`) | 1 | 400 | **225** | 4.16 ms | 5.23 ms | **8.14 ms** | 27.12 ms |
 | Live HTTP `POST /orders` (`FSYNC_EVERY_BATCH`) | 32 (virtual) | 6,000 | **1,269** | 21.95 ms | 43.19 ms | **55.61 ms** | 73.58 ms |
 
-*(Compared against the pre-optimization baseline load test, `NO_FSYNC` `p99` improved from `0.33 ms` to `0.27 ms`, `FSYNC_EVERY_BATCH` throughput rose from `4,191` to `5,788 ops/s` (+38.1%) with `p99` dropping from `85.28 ms` to `28.15 ms`, and HTTP `POST /orders` `p99` dropped from `68.19 ms` to `55.61 ms`.)*
+*Single-run measurements on the 4-vCPU KVM guest above. Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, tail latency is dominated by virtualized block-storage `fsync` jitter (milliseconds), not the ~50 ns saved in `OrderBook`; use the JMH table above to evaluate the in-memory `OrderBook` optimization in isolation.*
 
 ---
 
@@ -236,9 +237,10 @@ Measured end-to-end from caller submission (`CompletableFuture` enqueue or HTTP 
 | Failure / Limit | System Behavior |
 | --- | --- |
 | **Process crash (`SIGKILL`)** | On startup, `EngineRuntime` replays the binary WAL to deterministically rebuild all order books, resting order IDs, `ReadModel` views, and the `clientOrderId` idempotency cache. |
-| **Half-written or corrupted WAL tail** | `BinaryJournal.replay` verifies frame length bounds and `CRC32` checksums; any truncated or corrupted trailing frame is discarded via `FileChannel.truncate(validBytes)` + `force(true)` before accepting new traffic. |
-| **Client retries an order** | Duplicate `clientOrderId` hits the in-memory idempotency cache on the matching thread and returns the original `MatchResult` (`duplicate: true`) without matching twice. |
-| **PostgreSQL is down (at boot or mid-run)** | Matching, journaling, REST queries, and WebSocket streaming continue unaffected. `PostgresProjector` backs off and replays missed records from the WAL via a separate read-only `FileChannel`, skipping any `seq <= projector_checkpoint.last_applied_seq`. |
+| **Incomplete trailing WAL record vs. mid-file corruption** | `BinaryJournal.replay` truncates **only** an incomplete or corrupted final trailing record at EOF (`FileChannel.truncate(validBytes)` + `force(true)`). On mid-file corruption or an invalid frame header, replay throws `JournalCorruptionException`, refuses to start, and leaves the WAL file completely untouched. |
+| **Fatal pipeline thread failure (sequencer / matcher / outbound)** | `EngineRuntime` immediately stops accepting commands, fails all in-flight futures with `EngineUnavailableException` (`503 Service Unavailable`), halts sibling pipeline threads, and reports `DOWN` (`503`) on `GET /health`. |
+| **Client retries or reuses `clientOrderId`** | An identical retry returns the original `MatchResult` (`duplicate: true`) without matching twice. Reusing an existing `clientOrderId` with different symbol, side, type, price, or quantity is rejected with HTTP `409 Conflict` without modifying the original order. |
+| **PostgreSQL is down (at boot or mid-run)** | Matching, journaling, REST queries, and WebSocket streaming continue unaffected. `PostgresProjector` backs off and replays missed records from the WAL via a separate read-only `FileChannel`, skipping any `seq <= projector_checkpoint.last_applied_seq`. If the WAL's max sequence is behind the database checkpoint (e.g., deleted WAL), the projector refuses to silently skip new orders and reports unhealthy. |
 | **Slow WebSocket consumer** | Each WebSocket client has a bounded outbound queue (`ome.feed.client-queue-capacity`, default `1024`). Overflow evicts only that client asynchronously with close status `1008 POLICY_VIOLATION`. |
 | **Power cut before disk flush** | Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, any order that has entered the matcher or returned `200`/`201` was already `fsync`ed; in-flight orders not yet drained by the sequencer (or page-cache writes under `NO_FSYNC`) can be lost. |
 | **Known architectural limits** | 1. **Single-JVM memory ceiling:** Open resting orders and the `clientOrderId` idempotency map reside in heap; long-running deployments would need periodic book snapshotting, WAL log compaction/rotation, and TTL eviction on the idempotency cache.<br>2. **Single matching thread:** Eliminates lock contention and preserves global ordering across symbols, at the cost of bounding CPU matching capacity to one core.<br>3. **No TLS, authentication, or user accounts:** Designed strictly as an internal/local single-node engine prototype. |

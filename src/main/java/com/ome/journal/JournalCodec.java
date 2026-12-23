@@ -19,7 +19,7 @@ public final class JournalCodec {
     public static final int LENGTH_FIELD_BYTES = 4;
     public static final int CRC_BYTES = 4;
     public static final int MIN_LENGTH = HEADER_BYTES;
-    public static final int MAX_LENGTH = 65_536;
+    public static final int MAX_LENGTH = 1_024;
 
     private JournalCodec() {
     }

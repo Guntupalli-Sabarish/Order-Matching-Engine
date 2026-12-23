@@ -10,6 +10,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -20,6 +21,9 @@ import java.util.function.LongSupplier;
  * </pre>
  * The outbound dispatcher updates {@link ReadModel} first, completes caller futures second,
  * and notifies downstream async listeners (PostgreSQL projector, WebSocket feed) without blocking.
+ *
+ * <p>If any core pipeline thread (sequencer, matcher, or outbound dispatcher) dies unexpectedly,
+ * the engine immediately stops accepting new commands, fails all pending futures, and reports unhealthy.
  */
 public final class EngineRuntime implements Closeable {
 
@@ -36,6 +40,7 @@ public final class EngineRuntime implements Closeable {
 
     private final AtomicBoolean started = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicReference<Throwable> fatalFailure = new AtomicReference<>();
 
     private volatile boolean sequencerDone = false;
     private volatile boolean matcherDone = false;
@@ -71,11 +76,17 @@ public final class EngineRuntime implements Closeable {
         if (!started.compareAndSet(false, true)) {
             return;
         }
-        // Replay journal before opening for new traffic to rebuild books, idempotency cache, and read model.
-        this.replayStats = journal.replay(record -> {
-            EngineOutput output = matchingEngine.applyRecord(record, 0L);
-            readModel.apply(output);
-        });
+        try {
+            // Replay journal before opening for new traffic to rebuild books, idempotency cache, and read model.
+            this.replayStats = journal.replay(record -> {
+                EngineOutput output = matchingEngine.applyRecord(record, 0L);
+                readModel.apply(output);
+            });
+        } catch (Throwable t) {
+            started.set(false);
+            gateway.markFailed(t);
+            throw t;
+        }
 
         this.sequencer = new Sequencer(
                 inboundQueue,
@@ -83,11 +94,14 @@ public final class EngineRuntime implements Closeable {
                 journal,
                 replayStats.lastSeq(),
                 config.maxBatchSize(),
-                clockMillis);
+                clockMillis,
+                cause -> onFatalFailure("sequencer", cause));
 
         this.sequencerThread = new Thread(() -> {
             try {
                 sequencer.run();
+            } catch (Throwable t) {
+                onFatalFailure("sequencer", t);
             } finally {
                 sequencerDone = true;
             }
@@ -104,7 +118,7 @@ public final class EngineRuntime implements Closeable {
     private void runMatcherLoop() {
         matcherThreadId = Thread.currentThread().threadId();
         try {
-            while (!sequencerDone || !sequencedQueue.isEmpty()) {
+            while (fatalFailure.get() == null && (!sequencerDone || !sequencedQueue.isEmpty())) {
                 SequencedCommand cmd = sequencedQueue.poll(10, TimeUnit.MILLISECONDS);
                 if (cmd == null) {
                     continue;
@@ -114,6 +128,8 @@ public final class EngineRuntime implements Closeable {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (Throwable t) {
+            onFatalFailure("matcher", t);
         } finally {
             matcherDone = true;
         }
@@ -121,7 +137,7 @@ public final class EngineRuntime implements Closeable {
 
     private void runOutboundLoop() {
         try {
-            while (!matcherDone || !outboundQueue.isEmpty()) {
+            while (fatalFailure.get() == null && (!matcherDone || !outboundQueue.isEmpty())) {
                 EngineOutput output = outboundQueue.poll(10, TimeUnit.MILLISECONDS);
                 if (output == null) {
                     continue;
@@ -141,7 +157,52 @@ public final class EngineRuntime implements Closeable {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (Throwable t) {
+            onFatalFailure("outbound", t);
         }
+    }
+
+    void onFatalFailure(String component, Throwable cause) {
+        EngineUnavailableException wrapped = new EngineUnavailableException(
+                "Fatal failure in " + component + " thread: " + cause.getMessage(), cause);
+        if (fatalFailure.compareAndSet(null, wrapped)) {
+            gateway.markFailed(wrapped);
+            if (sequencer != null) {
+                sequencer.requestStop();
+            }
+            sequencerDone = true;
+            matcherDone = true;
+            Thread current = Thread.currentThread();
+            interruptOther(sequencerThread, current);
+            interruptOther(matcherThread, current);
+            interruptOther(outboundThread, current);
+        } else {
+            gateway.failAllPending(fatalFailure.get());
+        }
+    }
+
+    private static void interruptOther(Thread target, Thread current) {
+        if (target != null && target != current) {
+            target.interrupt();
+        }
+    }
+
+    public boolean isHealthy() {
+        return started.get()
+                && !closed.get()
+                && fatalFailure.get() == null
+                && gateway.isAccepting()
+                && isAlive(sequencerThread)
+                && isAlive(matcherThread)
+                && isAlive(outboundThread);
+    }
+
+    public Throwable fatalFailure() {
+        return fatalFailure.get();
+    }
+
+    private static boolean isAlive(Thread t) {
+        return t != null && t.isAlive();
     }
 
     public CommandGateway gateway() {
@@ -193,7 +254,8 @@ public final class EngineRuntime implements Closeable {
         joinQuietly(matcherThread);
         matcherDone = true;
         joinQuietly(outboundThread);
-        gateway.failAllPending(new IllegalStateException("Engine closed"));
+        Throwable cause = fatalFailure.get();
+        gateway.failAllPending(cause != null ? cause : new EngineUnavailableException("Engine closed"));
         journal.close();
     }
 

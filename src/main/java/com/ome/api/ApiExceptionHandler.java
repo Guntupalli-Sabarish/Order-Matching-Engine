@@ -1,5 +1,6 @@
 package com.ome.api;
 
+import com.ome.engine.EngineUnavailableException;
 import com.ome.engine.QueueFullException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -27,5 +28,11 @@ public class ApiExceptionHandler {
     public ResponseEntity<ErrorResponse> handleQueueFull(QueueFullException ex) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .body(new ErrorResponse("QUEUE_FULL", ex.getMessage()));
+    }
+
+    @ExceptionHandler(EngineUnavailableException.class)
+    public ResponseEntity<ErrorResponse> handleEngineUnavailable(EngineUnavailableException ex) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(new ErrorResponse("ENGINE_UNAVAILABLE", ex.getMessage()));
     }
 }

@@ -98,6 +98,7 @@ public final class BinaryJournal implements Closeable {
         while (offset < fileSize) {
             long remainingFile = fileSize - offset;
             if (remainingFile < JournalCodec.LENGTH_FIELD_BYTES) {
+                // Incomplete trailing length prefix at EOF -> safe to truncate tail.
                 break;
             }
 
@@ -109,11 +110,33 @@ public final class BinaryJournal implements Closeable {
             lengthBuf.flip();
             int bodyLen = lengthBuf.getInt();
             if (bodyLen < JournalCodec.MIN_LENGTH || bodyLen > JournalCodec.MAX_LENGTH) {
-                break;
+                throw new JournalCorruptionException(
+                        "Invalid WAL frame length " + bodyLen + " (fileSize=" + fileSize + ")", offset);
             }
 
             long frameBytes = (long) JournalCodec.LENGTH_FIELD_BYTES + bodyLen + JournalCodec.CRC_BYTES;
             if (remainingFile < frameBytes) {
+                // Incomplete last record: if enough header bytes exist, verify monotonic seq & valid type
+                // so a corrupted mid-file length field does not masquerade as a torn tail.
+                if (remainingFile >= JournalCodec.LENGTH_FIELD_BYTES + JournalCodec.HEADER_BYTES) {
+                    ByteBuffer hdr = ByteBuffer.allocate(JournalCodec.HEADER_BYTES);
+                    if (readFully(ch, hdr, offset + JournalCodec.LENGTH_FIELD_BYTES) == JournalCodec.HEADER_BYTES) {
+                        hdr.flip();
+                        long candidateSeq = hdr.getLong();
+                        hdr.getLong(); // timestamp
+                        byte typeCode = hdr.get();
+                        boolean validType = (typeCode == JournalRecordType.SUBMIT_ORDER.code()
+                                || typeCode == JournalRecordType.CANCEL_ORDER.code());
+                        boolean validSeq = candidateSeq > lastSeq
+                                && (lastSeq == 0L || candidateSeq == lastSeq + 1L);
+                        if (!validType || !validSeq) {
+                            throw new JournalCorruptionException(
+                                    "Corrupted WAL header/length at offset " + offset
+                                            + " (bodyLen=" + bodyLen + ", remaining=" + remainingFile + ")",
+                                    offset);
+                        }
+                    }
+                }
                 break;
             }
 
@@ -128,6 +151,14 @@ public final class BinaryJournal implements Closeable {
             try {
                 record = JournalCodec.decodeBody(bodyLen, bodyAndCrc, readCrc);
             } catch (IllegalArgumentException corrupted) {
+                if (remainingFile > frameBytes) {
+                    throw new JournalCorruptionException(
+                            "Mid-file WAL corruption detected with " + (remainingFile - frameBytes)
+                                    + " trailing bytes remaining",
+                            offset,
+                            corrupted);
+                }
+                // Corrupted final record at exact EOF (torn flush) -> truncate only this last record.
                 break;
             }
 

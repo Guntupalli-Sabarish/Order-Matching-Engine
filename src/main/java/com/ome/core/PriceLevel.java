@@ -45,6 +45,7 @@ public final class PriceLevel {
     }
 
     public void addLast(OrderNode node) {
+        long updatedTotal = Math.addExact(totalQuantity, node.remainingQuantity());
         node.parentLevel = this;
         node.prev = tail;
         node.next = null;
@@ -54,7 +55,7 @@ public final class PriceLevel {
             tail.next = node;
         }
         tail = node;
-        totalQuantity += node.remainingQuantity();
+        totalQuantity = updatedTotal;
         orderCount++;
     }
 

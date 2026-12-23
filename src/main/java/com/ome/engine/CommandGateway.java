@@ -18,6 +18,7 @@ public final class CommandGateway {
             new ConcurrentHashMap<>();
     private final AtomicLong requestIds = new AtomicLong(1L);
     private volatile boolean accepting = true;
+    private volatile Throwable failureCause;
 
     public CommandGateway(ArrayBlockingQueue<EngineCommand> inboundQueue) {
         this.inboundQueue = inboundQueue;
@@ -43,9 +44,7 @@ public final class CommandGateway {
     }
 
     private CompletableFuture<EngineOutput> enqueue(long requestId, EngineCommand cmd) {
-        if (!accepting) {
-            throw new QueueFullException("Engine is shutting down");
-        }
+        checkAccepting();
         CompletableFuture<EngineOutput> future = new CompletableFuture<>();
         pendingFutures.put(requestId, future);
         if (!inboundQueue.offer(cmd)) {
@@ -53,7 +52,30 @@ public final class CommandGateway {
             throw new QueueFullException("Command queue is full (capacity=" + inboundQueue.remainingCapacity()
                     + " remaining)");
         }
+        // Close race window if engine failed or stopped concurrently with offer().
+        if (!accepting) {
+            CompletableFuture<EngineOutput> removed = pendingFutures.remove(requestId);
+            inboundQueue.remove(cmd);
+            Throwable cause = failureCause;
+            EngineUnavailableException ex = cause != null
+                    ? new EngineUnavailableException("Engine halted: " + cause.getMessage(), cause)
+                    : new EngineUnavailableException("Engine is not accepting commands");
+            if (removed != null) {
+                removed.completeExceptionally(ex);
+            }
+            throw ex;
+        }
         return future;
+    }
+
+    private void checkAccepting() {
+        Throwable cause = failureCause;
+        if (cause != null) {
+            throw new EngineUnavailableException("Engine halted: " + cause.getMessage(), cause);
+        }
+        if (!accepting) {
+            throw new EngineUnavailableException("Engine is shutting down");
+        }
     }
 
     public void complete(EngineOutput output) {
@@ -69,6 +91,16 @@ public final class CommandGateway {
 
     public void stopAccepting() {
         accepting = false;
+    }
+
+    public void markFailed(Throwable cause) {
+        this.failureCause = cause;
+        this.accepting = false;
+        failAllPending(cause);
+    }
+
+    public boolean isAccepting() {
+        return accepting && failureCause == null;
     }
 
     public void failAllPending(Throwable cause) {

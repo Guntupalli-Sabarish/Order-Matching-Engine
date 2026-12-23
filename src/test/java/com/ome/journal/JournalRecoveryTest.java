@@ -196,4 +196,57 @@ class JournalRecoveryTest {
         }
         assertFalse(Files.exists(Path.of("nonexistent" + File.separator + "wal")));
     }
+
+    @Test
+    void refusesToStartAndPreservesFileOnMidFileBitFlip() throws Exception {
+        Path journalPath = tempDir.resolve("midfile-corrupt.wal");
+        List<JournalRecord> records = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            records.add(new JournalRecord.SubmitOrderRecord(
+                    i, 1_000L + i, "ord-" + i, "AAPL", Side.BUY, OrderType.LIMIT, 100L + i, 10L));
+        }
+        try (BinaryJournal j = new BinaryJournal(journalPath, FlushPolicy.FSYNC_EVERY_BATCH)) {
+            j.appendBatch(records);
+        }
+
+        // Flip 1 bit inside the payload of the 2nd record (leaving records 3..10 intact after it).
+        int firstFrameSize = JournalCodec.frameSize(records.get(0));
+        byte[] bytes = Files.readAllBytes(journalPath);
+        bytes[firstFrameSize + JournalCodec.LENGTH_FIELD_BYTES + 10] ^= 0x04;
+        Files.write(journalPath, bytes);
+
+        long sizeBefore = Files.size(journalPath);
+        try (EngineRuntime runtime = new EngineRuntime(EngineConfig.defaults(journalPath))) {
+            assertThrows(JournalCorruptionException.class, runtime::start);
+            assertFalse(runtime.isHealthy());
+        }
+        // File MUST NOT be truncated when mid-file corruption occurs.
+        assertEquals(sizeBefore, Files.size(journalPath));
+        assertTrue(java.util.Arrays.equals(bytes, Files.readAllBytes(journalPath)));
+    }
+
+    @Test
+    void refusesToStartAndPreservesFileOnCorruptedMidFileLength() throws Exception {
+        Path journalPath = tempDir.resolve("midfile-bad-len.wal");
+        List<JournalRecord> records = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            records.add(new JournalRecord.SubmitOrderRecord(
+                    i, 1_000L + i, "ord-" + i, "AAPL", Side.BUY, OrderType.LIMIT, 100L + i, 10L));
+        }
+        try (BinaryJournal j = new BinaryJournal(journalPath, FlushPolicy.FSYNC_EVERY_BATCH)) {
+            j.appendBatch(records);
+        }
+
+        // Corrupt the length prefix of the 2nd record.
+        int firstFrameSize = JournalCodec.frameSize(records.get(0));
+        byte[] bytes = Files.readAllBytes(journalPath);
+        bytes[firstFrameSize] = 0x7F;
+        Files.write(journalPath, bytes);
+
+        long sizeBefore = Files.size(journalPath);
+        try (BinaryJournal j = new BinaryJournal(journalPath, FlushPolicy.FSYNC_EVERY_BATCH)) {
+            assertThrows(JournalCorruptionException.class, () -> j.replay(r -> {}));
+        }
+        assertEquals(sizeBefore, Files.size(journalPath));
+    }
 }

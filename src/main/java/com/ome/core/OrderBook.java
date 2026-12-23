@@ -84,11 +84,13 @@ public final class OrderBook {
             LongSupplier tradeIdSupplier,
             List<LevelDelta> levelDeltas,
             TradeListener tradeListener) {
-        if (price <= 0) {
-            throw new IllegalArgumentException("Limit price must be > 0 ticks");
+        if (price <= 0 || price > OrderLimits.MAX_PRICE) {
+            throw new IllegalArgumentException(
+                    "Limit price must be between 1 and " + OrderLimits.MAX_PRICE + " ticks");
         }
-        if (quantity <= 0) {
-            throw new IllegalArgumentException("Order quantity must be > 0");
+        if (quantity <= 0 || quantity > OrderLimits.MAX_QUANTITY) {
+            throw new IllegalArgumentException(
+                    "Order quantity must be between 1 and " + OrderLimits.MAX_QUANTITY);
         }
         return match(
                 seq,
@@ -125,8 +127,9 @@ public final class OrderBook {
             LongSupplier tradeIdSupplier,
             List<LevelDelta> levelDeltas,
             TradeListener tradeListener) {
-        if (quantity <= 0) {
-            throw new IllegalArgumentException("Order quantity must be > 0");
+        if (quantity <= 0 || quantity > OrderLimits.MAX_QUANTITY) {
+            throw new IllegalArgumentException(
+                    "Order quantity must be between 1 and " + OrderLimits.MAX_QUANTITY);
         }
         return match(
                 seq,

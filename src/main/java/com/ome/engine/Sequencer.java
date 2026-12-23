@@ -4,8 +4,10 @@ import com.ome.journal.BinaryJournal;
 import com.ome.journal.JournalRecord;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -21,6 +23,7 @@ public final class Sequencer implements Runnable {
     private final BinaryJournal journal;
     private final int maxBatchSize;
     private final LongSupplier clockMillis;
+    private final Consumer<Throwable> onFailure;
     private long nextSeq;
     private volatile boolean stopping = false;
     private volatile Throwable failure;
@@ -32,12 +35,24 @@ public final class Sequencer implements Runnable {
             long lastReplayedSeq,
             int maxBatchSize,
             LongSupplier clockMillis) {
+        this(inboundQueue, sequencedQueue, journal, lastReplayedSeq, maxBatchSize, clockMillis, ignored -> {});
+    }
+
+    public Sequencer(
+            BlockingQueue<EngineCommand> inboundQueue,
+            BlockingQueue<SequencedCommand> sequencedQueue,
+            BinaryJournal journal,
+            long lastReplayedSeq,
+            int maxBatchSize,
+            LongSupplier clockMillis,
+            Consumer<Throwable> onFailure) {
         this.inboundQueue = inboundQueue;
         this.sequencedQueue = sequencedQueue;
         this.journal = journal;
         this.nextSeq = lastReplayedSeq + 1L;
         this.maxBatchSize = maxBatchSize;
         this.clockMillis = clockMillis;
+        this.onFailure = Objects.requireNonNull(onFailure, "onFailure");
     }
 
     public void requestStop() {
@@ -86,6 +101,7 @@ public final class Sequencer implements Runnable {
             Thread.currentThread().interrupt();
         } catch (Throwable t) {
             failure = t;
+            onFailure.accept(t);
         }
     }
 

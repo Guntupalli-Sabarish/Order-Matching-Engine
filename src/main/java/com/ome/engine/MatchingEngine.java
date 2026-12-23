@@ -5,6 +5,7 @@ import com.ome.core.CancelResult;
 import com.ome.core.LevelDelta;
 import com.ome.core.MatchResult;
 import com.ome.core.OrderBook;
+import com.ome.core.OrderLimits;
 import com.ome.core.OrderStatus;
 import com.ome.core.OrderType;
 import com.ome.journal.JournalRecord;
@@ -51,7 +52,20 @@ public final class MatchingEngine {
             JournalRecord.SubmitOrderRecord cmd) {
         MatchResult cached = idempotencyCache.get(cmd.clientOrderId());
         if (cached != null) {
-            return new EngineOutput(seq, timestamp, requestId, cached.asDuplicate(), null, List.of(), List.of(), true);
+            if (matchesOriginalRequest(cached, cmd)) {
+                return new EngineOutput(
+                        seq, timestamp, requestId, cached.asDuplicate(), null, List.of(), List.of(), true);
+            }
+            MatchResult conflict = MatchResult.conflict(
+                    seq,
+                    cmd.clientOrderId(),
+                    cmd.symbol(),
+                    cmd.side(),
+                    cmd.orderType(),
+                    cmd.price(),
+                    cmd.quantity(),
+                    timestamp);
+            return new EngineOutput(seq, timestamp, requestId, conflict, null, List.of(), List.of(), false);
         }
 
         String rejection = validateSubmit(cmd);
@@ -206,12 +220,25 @@ public final class MatchingEngine {
         return new EngineOutput(seq, timestamp, requestId, null, cancelResult, List.of(event), deltas, false);
     }
 
+    private static boolean matchesOriginalRequest(MatchResult cached, JournalRecord.SubmitOrderRecord cmd) {
+        long normalizedPrice = cmd.orderType() == OrderType.LIMIT ? cmd.price() : 0L;
+        return cached.symbol().equals(cmd.symbol())
+                && cached.side() == cmd.side()
+                && cached.type() == cmd.orderType()
+                && cached.price() == normalizedPrice
+                && cached.originalQuantity() == cmd.quantity();
+    }
+
     private String validateSubmit(JournalRecord.SubmitOrderRecord cmd) {
-        if (cmd.clientOrderId() == null || cmd.clientOrderId().isBlank()) {
-            return "clientOrderId must be non-blank";
+        String idErr = OrderLimits.validateIdentifier(
+                cmd.clientOrderId(), "clientOrderId", OrderLimits.MAX_CLIENT_ORDER_ID_LENGTH);
+        if (idErr != null) {
+            return idErr;
         }
-        if (cmd.symbol() == null || cmd.symbol().isBlank()) {
-            return "symbol must be non-blank";
+        String symErr = OrderLimits.validateIdentifier(
+                cmd.symbol(), "symbol", OrderLimits.MAX_SYMBOL_LENGTH);
+        if (symErr != null) {
+            return symErr;
         }
         if (cmd.side() == null) {
             return "side is required";
@@ -219,11 +246,15 @@ public final class MatchingEngine {
         if (cmd.orderType() == null) {
             return "orderType is required";
         }
-        if (cmd.quantity() <= 0) {
-            return "quantity must be > 0";
+        String qtyErr = OrderLimits.validateQuantity(cmd.quantity());
+        if (qtyErr != null) {
+            return qtyErr;
         }
-        if (cmd.orderType() == OrderType.LIMIT && cmd.price() <= 0) {
-            return "price must be > 0 ticks for LIMIT orders";
+        if (cmd.orderType() == OrderType.LIMIT) {
+            String priceErr = OrderLimits.validateLimitPrice(cmd.price());
+            if (priceErr != null) {
+                return priceErr;
+            }
         }
         return null;
     }
