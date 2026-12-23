@@ -5,6 +5,7 @@ package com.ome.core;
  */
 public final class PriceLevel {
     private final long price;
+    private final Long boxedPrice;
     private OrderNode head;
     private OrderNode tail;
     private long totalQuantity;
@@ -12,10 +13,15 @@ public final class PriceLevel {
 
     public PriceLevel(long price) {
         this.price = price;
+        this.boxedPrice = price;
     }
 
     public long price() {
         return price;
+    }
+
+    Long boxedPrice() {
+        return boxedPrice;
     }
 
     public OrderNode head() {

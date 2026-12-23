@@ -2,7 +2,6 @@ package com.ome.core;
 
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -24,7 +23,12 @@ public final class OrderBook {
     private final String symbol;
     private final TreeMap<Long, PriceLevel> bids = new TreeMap<>(Comparator.reverseOrder());
     private final TreeMap<Long, PriceLevel> asks = new TreeMap<>();
-    private final HashMap<Long, OrderNode> ordersById = new HashMap<>();
+    private final LongOrderMap ordersById = new LongOrderMap(4096);
+
+    private PriceLevel bestBid;
+    private PriceLevel bestAsk;
+    private PriceLevel lastBidLevel;
+    private PriceLevel lastAskLevel;
 
     public OrderBook(String symbol) {
         if (symbol == null || symbol.isBlank()) {
@@ -50,11 +54,11 @@ public final class OrderBook {
     }
 
     public Long bestBidPrice() {
-        return bids.isEmpty() ? null : bids.firstKey();
+        return bestBid == null ? null : bestBid.price();
     }
 
     public Long bestAskPrice() {
-        return asks.isEmpty() ? null : asks.firstKey();
+        return bestAsk == null ? null : bestAsk.price();
     }
 
     public MatchResult matchLimit(
@@ -150,25 +154,29 @@ public final class OrderBook {
             LongSupplier tradeIdSupplier,
             List<LevelDelta> levelDeltas,
             TradeListener tradeListener) {
-        TreeMap<Long, PriceLevel> oppositeBook = side == Side.BUY ? asks : bids;
+        boolean isBuy = side == Side.BUY;
         Side oppositeSide = side.opposite();
         long remaining = quantity;
         long filled = 0L;
-        List<Trade> trades = new ArrayList<>();
 
-        while (remaining > 0 && !oppositeBook.isEmpty()) {
-            Map.Entry<Long, PriceLevel> bestEntry = oppositeBook.firstEntry();
-            long bestPrice = bestEntry.getKey();
+        Trade singleTrade = null;
+        List<Trade> multiTrades = null;
+
+        while (remaining > 0) {
+            PriceLevel level = isBuy ? bestAsk : bestBid;
+            if (level == null) {
+                break;
+            }
+            long bestPrice = level.price();
             if (type == OrderType.LIMIT) {
-                if (side == Side.BUY && bestPrice > price) {
+                if (isBuy && bestPrice > price) {
                     break;
                 }
-                if (side == Side.SELL && bestPrice < price) {
+                if (!isBuy && bestPrice < price) {
                     break;
                 }
             }
 
-            PriceLevel level = bestEntry.getValue();
             boolean levelTouched = false;
             while (remaining > 0 && !level.isEmpty()) {
                 OrderNode maker = level.head();
@@ -182,10 +190,10 @@ public final class OrderBook {
                 levelTouched = true;
 
                 long tradeId = tradeIdSupplier.getAsLong();
-                long buyOrderId = side == Side.BUY ? orderId : maker.orderId();
-                String buyClientOrderId = side == Side.BUY ? clientOrderId : maker.clientOrderId();
-                long sellOrderId = side == Side.SELL ? orderId : maker.orderId();
-                String sellClientOrderId = side == Side.SELL ? clientOrderId : maker.clientOrderId();
+                long buyOrderId = isBuy ? orderId : maker.orderId();
+                String buyClientOrderId = isBuy ? clientOrderId : maker.clientOrderId();
+                long sellOrderId = isBuy ? maker.orderId() : orderId;
+                String sellClientOrderId = isBuy ? maker.clientOrderId() : clientOrderId;
 
                 Trade trade = new Trade(
                         tradeId,
@@ -200,14 +208,22 @@ public final class OrderBook {
                         side,
                         seq,
                         timestamp);
-                trades.add(trade);
+                if (singleTrade == null) {
+                    singleTrade = trade;
+                } else {
+                    if (multiTrades == null) {
+                        multiTrades = new ArrayList<>(4);
+                        multiTrades.add(singleTrade);
+                    }
+                    multiTrades.add(trade);
+                }
                 if (tradeListener != null) {
                     tradeListener.onTrade(trade, maker.remainingQuantity(), remaining);
                 }
             }
 
             if (level.isEmpty()) {
-                oppositeBook.remove(bestPrice);
+                removeEmptyLevel(oppositeSide, level);
                 if (levelDeltas != null && levelTouched) {
                     levelDeltas.add(new LevelDelta(symbol, oppositeSide, bestPrice, 0L, 0));
                 }
@@ -223,8 +239,7 @@ public final class OrderBook {
 
         if (remaining > 0) {
             if (type == OrderType.LIMIT) {
-                TreeMap<Long, PriceLevel> ownBook = side == Side.BUY ? bids : asks;
-                PriceLevel ownLevel = ownBook.computeIfAbsent(price, PriceLevel::new);
+                PriceLevel ownLevel = getOrCreateOwnLevel(side, price);
                 OrderNode restingNode = new OrderNode(
                         orderId, clientOrderId, symbol, side, price, quantity, remaining, timestamp, seq);
                 ownLevel.addLast(restingNode);
@@ -242,6 +257,10 @@ public final class OrderBook {
         } else {
             status = OrderStatus.FILLED;
         }
+
+        List<Trade> trades = multiTrades != null
+                ? multiTrades
+                : (singleTrade != null ? List.of(singleTrade) : List.of());
 
         return new MatchResult(
                 seq,
@@ -262,6 +281,78 @@ public final class OrderBook {
                 false);
     }
 
+    private PriceLevel getOrCreateOwnLevel(Side side, long price) {
+        if (side == Side.BUY) {
+            if (bestBid != null && bestBid.price() == price) {
+                return bestBid;
+            }
+            if (lastBidLevel != null && lastBidLevel.price() == price) {
+                return lastBidLevel;
+            }
+            if (bestBid == null || price > bestBid.price()) {
+                PriceLevel created = new PriceLevel(price);
+                bids.put(created.boxedPrice(), created);
+                bestBid = created;
+                lastBidLevel = created;
+                return created;
+            }
+            PriceLevel level = bids.get(price);
+            if (level == null) {
+                level = new PriceLevel(price);
+                bids.put(level.boxedPrice(), level);
+            }
+            lastBidLevel = level;
+            return level;
+        } else {
+            if (bestAsk != null && bestAsk.price() == price) {
+                return bestAsk;
+            }
+            if (lastAskLevel != null && lastAskLevel.price() == price) {
+                return lastAskLevel;
+            }
+            if (bestAsk == null || price < bestAsk.price()) {
+                PriceLevel created = new PriceLevel(price);
+                asks.put(created.boxedPrice(), created);
+                bestAsk = created;
+                lastAskLevel = created;
+                return created;
+            }
+            PriceLevel level = asks.get(price);
+            if (level == null) {
+                level = new PriceLevel(price);
+                asks.put(level.boxedPrice(), level);
+            }
+            lastAskLevel = level;
+            return level;
+        }
+    }
+
+    private void removeEmptyLevel(Side side, PriceLevel level) {
+        if (side == Side.BUY) {
+            if (lastBidLevel == level) {
+                lastBidLevel = null;
+            }
+            if (bestBid == level) {
+                bids.pollFirstEntry();
+                Map.Entry<Long, PriceLevel> next = bids.firstEntry();
+                bestBid = next == null ? null : next.getValue();
+            } else {
+                bids.remove(level.boxedPrice());
+            }
+        } else {
+            if (lastAskLevel == level) {
+                lastAskLevel = null;
+            }
+            if (bestAsk == level) {
+                asks.pollFirstEntry();
+                Map.Entry<Long, PriceLevel> next = asks.firstEntry();
+                bestAsk = next == null ? null : next.getValue();
+            } else {
+                asks.remove(level.boxedPrice());
+            }
+        }
+    }
+
     public CancelResult cancel(long seq, long orderId, long timestamp) {
         return cancel(seq, orderId, timestamp, null);
     }
@@ -278,8 +369,7 @@ public final class OrderBook {
         level.remove(node);
 
         if (level.isEmpty()) {
-            TreeMap<Long, PriceLevel> sideBook = node.side() == Side.BUY ? bids : asks;
-            sideBook.remove(node.price());
+            removeEmptyLevel(node.side(), level);
             if (levelDeltas != null) {
                 levelDeltas.add(new LevelDelta(symbol, node.side(), node.price(), 0L, 0));
             }
