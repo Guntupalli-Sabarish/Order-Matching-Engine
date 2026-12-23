@@ -165,6 +165,14 @@ public final class BinaryJournal implements Closeable {
                             offset,
                             corrupted);
                 }
+                long laterValidOffset = findLaterValidFrameOffset(ch, offset, fileSize, lastSeq, readCrc);
+                if (laterValidOffset >= 0) {
+                    throw new JournalCorruptionException(
+                            "Mid-file WAL length corruption at offset " + offset
+                                    + ": valid later frame found at offset " + laterValidOffset,
+                            offset,
+                            corrupted);
+                }
                 // Corrupted final record at exact EOF (torn flush) -> truncate only this last record.
                 break;
             }

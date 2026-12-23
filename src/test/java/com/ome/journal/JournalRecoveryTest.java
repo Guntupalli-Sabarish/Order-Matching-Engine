@@ -279,4 +279,31 @@ class JournalRecoveryTest {
             assertTrue(java.util.Arrays.equals(bytes, Files.readAllBytes(journalPath)));
         }
     }
+
+    @Test
+    void refusesToStartWhenRecord1LengthCorruptedToExactEof() throws Exception {
+        Path journalPath = tempDir.resolve("record1-exact-eof-len.wal");
+        List<JournalRecord> records = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            records.add(new JournalRecord.SubmitOrderRecord(
+                    i, 1_000L + i, "ord-" + i, "AAPL", Side.BUY, OrderType.LIMIT, 100L + i, 10L));
+        }
+        try (BinaryJournal j = new BinaryJournal(journalPath, FlushPolicy.FSYNC_EVERY_BATCH)) {
+            j.appendBatch(records);
+        }
+
+        byte[] bytes = Files.readAllBytes(journalPath);
+        int badLength = bytes.length - (JournalCodec.LENGTH_FIELD_BYTES + JournalCodec.CRC_BYTES);
+        ByteBuffer.wrap(bytes, 0, 4).putInt(badLength);
+        Files.write(journalPath, bytes);
+
+        long sizeBefore = Files.size(journalPath);
+        try (EngineRuntime runtime = new EngineRuntime(EngineConfig.defaults(journalPath))) {
+            assertThrows(JournalCorruptionException.class, runtime::start);
+            assertFalse(runtime.isHealthy());
+        }
+        // File MUST NOT be truncated to 0 records when records 2..10 still exist.
+        assertEquals(sizeBefore, Files.size(journalPath));
+        assertTrue(java.util.Arrays.equals(bytes, Files.readAllBytes(journalPath)));
+    }
 }
