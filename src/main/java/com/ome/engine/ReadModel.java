@@ -45,11 +45,31 @@ public final class ReadModel {
             lastSeq.accumulateAndGet(seq, Math::max);
         }
 
+        // Seqlock: single writer; version is odd while a write is in progress.
+        private final AtomicLong version = new AtomicLong(0L);
+
+        void beginWrite() {
+            version.incrementAndGet();
+        }
+
+        void endWrite() {
+            version.incrementAndGet();
+        }
+
         BookSnapshot snapshot(String symbol, long globalSeq) {
-            List<BookLevelSnapshot> bidList = new ArrayList<>(bids.values());
-            List<BookLevelSnapshot> askList = new ArrayList<>(asks.values());
-            long seq = Math.max(lastSeq.get(), globalSeq);
-            return new BookSnapshot(symbol, seq, bidList, askList);
+            while (true) {
+                long v1 = version.get();
+                if ((v1 & 1L) != 0) {
+                    Thread.onSpinWait();
+                    continue;
+                }
+                List<BookLevelSnapshot> bidList = new ArrayList<>(bids.values());
+                List<BookLevelSnapshot> askList = new ArrayList<>(asks.values());
+                long seq = Math.max(lastSeq.get(), globalSeq);
+                if (version.get() == v1) {
+                    return new BookSnapshot(symbol, seq, bidList, askList);
+                }
+            }
         }
     }
 
@@ -142,8 +162,17 @@ public final class ReadModel {
         }
         long seq = output.seq();
 
+        List<SymbolBookView> touched = new ArrayList<>(1);
         for (LevelDelta delta : output.levelDeltas()) {
-            books.computeIfAbsent(delta.symbol(), ignored -> new SymbolBookView()).applyDelta(delta, seq);
+            SymbolBookView view = books.computeIfAbsent(delta.symbol(), ignored -> new SymbolBookView());
+            if (!touched.contains(view)) {
+                view.beginWrite();
+                touched.add(view);
+            }
+            view.applyDelta(delta, seq);
+        }
+        for (SymbolBookView view : touched) {
+            view.endWrite();
         }
 
         if (output.isSubmit()) {

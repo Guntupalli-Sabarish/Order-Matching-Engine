@@ -8,7 +8,7 @@ This engine solves that problem on a single Java 21 server by isolating a **100%
 
 - **Deterministic Sequencing & Recovery:** Every order or cancel command is assigned a monotonic sequence number and timestamp, framed with a `CRC32` checksum, and written to the WAL *before* reaching the matcher. The matcher reads no wall clock and uses no randomness, so replaying the WAL after a crash reconstructs the exact order books, trades, and idempotency state.
 - **Zero I/O on the Hot Path:** The matching thread mutates in-memory books exclusively and never waits on disk reads, database transactions, or network sockets.
-- **Decoupled Persistence & Market Data:** Outbound events fan out asynchronously to a lock-free in-memory read model, an idempotent PostgreSQL 18 projector (which survives database outages and catches up from the WAL), and a WebSocket market data feed that evicts slow consumers without stalling healthy subscribers.
+- **Decoupled Persistence & Market Data:** Outbound events fan out asynchronously to an in-memory read model (the matcher never blocks on it), an idempotent PostgreSQL 18 projector (which survives database outages and catches up from the WAL), and a WebSocket market data feed that evicts slow consumers without stalling healthy subscribers.
 
 ---
 
@@ -44,7 +44,7 @@ flowchart TD
 2. **Prices are `long` integer ticks.** No floating-point or `BigDecimal` arithmetic on the hot path.
 3. **The matcher reads no clock and uses no randomness.** The sequencer stamps monotonic `seq` and `timestamp` before writing to the WAL; `orderId = seq` and `tradeId` is a deterministic counter inside `MatchingEngine`.
 4. **Every command is journaled before it is matched.** On restart, replaying the WAL rebuilds identical order books, trades, and idempotency results.
-5. **Idempotent `clientOrderId` handling.** Repeated submissions with the same `clientOrderId` return the original `MatchResult` (`duplicate: true`) without matching twice. The cache is rebuilt during WAL replay.
+5. **Idempotent `clientOrderId` handling.** A repeated submission with the same `clientOrderId` and identical parameters returns the original `MatchResult` (`duplicate: true`) without matching twice; the same ID with different parameters is rejected with `409 Conflict`. The cache is rebuilt during WAL replay.
 6. **Pure-Java core.** `com.ome.core`, `com.ome.engine`, and `com.ome.journal` have zero Spring, Jakarta, or Jackson dependencies (enforced by `CoreArchitectureTest`).
 
 ### Package Structure
@@ -52,7 +52,7 @@ flowchart TD
 ```text
 src/main/java/com/ome/
 ├── core/        # Pure Java: OrderBook (TreeMap levels + intrusive FIFO doubly-linked lists + LongOrderMap)
-├── engine/      # CommandGateway, Sequencer, single-threaded MatchingEngine, lock-free ReadModel, EngineRuntime
+├── engine/      # CommandGateway, Sequencer, single-threaded MatchingEngine, ReadModel (seqlock-consistent book snapshots), EngineRuntime
 ├── journal/     # Append-only FileChannel WAL with CRC32 framing, configurable FlushPolicy, tail truncation
 ├── api/         # Spring Boot REST controllers, validation (400), backpressure (503), timeout (202)
 ├── projection/  # Async PostgreSQL 18 projector (idempotent via projector_checkpoint.last_applied_seq + WAL catch-up)
@@ -187,7 +187,7 @@ We profiled `OrderBookBenchmark` on a pre-populated 1,000-level order book (500 
 #### 1. Baseline Profile Findings
 
 - **`jfr view allocation-by-class`:**
-  - In `limitCrossingMatch`, `java.util.HashMap$Node` accounted for **58.18%** of total allocation pressure (721.4 B/op), followed by `java.lang.Object[]` at **11.90%** (caused by eagerly allocating `new ArrayList<>()` on every match and copying it again in `List.copyOf(trades)`), and `java.lang.Long` autoboxing at **1.21%**.
+  - In `limitCrossingMatch`, `java.util.HashMap$Node` accounted for **58.18%** of sampled allocation (JFR); total allocation was 721.4 B/op, followed by `java.lang.Object[]` at **11.90%** (caused by eagerly allocating `new ArrayList<>()` on every match and copying it again in `List.copyOf(trades)`), and `java.lang.Long` autoboxing at **1.21%**.
   - In `limitRestAndCancel`, `java.util.HashMap$Node` accounted for **39.35%** of allocation pressure (392.5 B/op).
 - **`jfr view hot-methods`:**
   - `TreeMap.getFirstEntry()` consumed **7.84%** of CPU samples in `limitCrossingMatch` (**3.76%** in `limitRestAndCancel`) just to inspect the top-of-book price on every incoming order.
@@ -213,7 +213,7 @@ Post-optimization JFR `allocation-by-class` confirmed **`HashMap$Node` (0.00%)**
 | `JournalCodecBenchmark.encodeSubmitFrame` | 5,628,150 ops/s | **5,553,893 ops/s** | ~0% (unchanged) | 112.4 B/op | **112.4 B/op** | 0.0% |
 | `JournalCodecBenchmark.decodeSubmitFrame` | 5,179,178 ops/s | **5,949,322 ops/s** | +14.9% (unchanged) | 224.5 B/op | **224.4 B/op** | 0.0% |
 
-*\*Note: Both runs executed with active `-prof gc` and `-prof jfr` instrumentation on a shared 4-vCPU KVM guest; `marketSweepFiveLevels` creates and deletes 5 fresh `TreeMap` levels per benchmark call, so it remains dominated by red-black tree rotations while still cutting per-op heap allocation by 343 B/op (-12.3%).*
+*\*Note: Both runs executed with active `-prof gc` and `-prof jfr` instrumentation on a shared 4-vCPU KVM guest; `marketSweepFiveLevels` creates and deletes 5 fresh `TreeMap` levels per benchmark call, the cause of the 15.5% throughput drop is unknown (not isolated); allocation per op did fall by 343 B/op (-12.3%).*
 
 ---
 
@@ -228,7 +228,7 @@ Measured end-to-end from caller submission (`CompletableFuture` enqueue or HTTP 
 | Engine pipeline (`FSYNC_EVERY_COMMAND`) | 1 | 400 | **225** | 4.16 ms | 5.23 ms | **8.14 ms** | 27.12 ms |
 | Live HTTP `POST /orders` (`FSYNC_EVERY_BATCH`) | 32 (virtual) | 6,000 | **1,269** | 21.95 ms | 43.19 ms | **55.61 ms** | 73.58 ms |
 
-*Single-run measurements on the 4-vCPU KVM guest above. Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, tail latency is dominated by virtualized block-storage `fsync` jitter (milliseconds), not the ~50 ns saved in `OrderBook`; use the JMH table above to evaluate the in-memory `OrderBook` optimization in isolation.*
+*Single-run measurements on the 4-vCPU KVM guest above, taken before the `ReadModel` and validation rewrites (commit `842f8fc`); not re-measured since. The `FSYNC_EVERY_BATCH` row is 5.8k ops/s at 64 concurrent closed-loop clients, so batches could not exceed 64 even though the max batch is 256. Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, tail latency is dominated by virtualized block-storage `fsync` jitter (milliseconds), not the ~50 ns saved in `OrderBook`; use the JMH table above to evaluate the in-memory `OrderBook` optimization in isolation.*
 
 ---
 
@@ -241,6 +241,9 @@ Measured end-to-end from caller submission (`CompletableFuture` enqueue or HTTP 
 | **Fatal pipeline thread failure (sequencer / matcher / outbound)** | `EngineRuntime` immediately stops accepting commands, fails all in-flight futures with `EngineUnavailableException` (`503 Service Unavailable`), halts sibling pipeline threads, and reports `DOWN` (`503`) on `GET /health`. |
 | **Client retries or reuses `clientOrderId`** | An identical retry returns the original `MatchResult` (`duplicate: true`) without matching twice. Reusing an existing `clientOrderId` with different symbol, side, type, price, or quantity is rejected with HTTP `409 Conflict` without modifying the original order. |
 | **PostgreSQL is down (at boot or mid-run)** | Matching, journaling, REST queries, and WebSocket streaming continue unaffected. `PostgresProjector` backs off and replays missed records from the WAL via a separate read-only `FileChannel`, skipping any `seq <= projector_checkpoint.last_applied_seq`. If the WAL's max sequence is behind the database checkpoint (e.g., deleted WAL), the projector refuses to silently skip new orders and reports unhealthy. |
+| **WebSocket broadcast queue full** | The shared broadcast queue drops events and only increments a counter. Subscribers are not notified and receive no gap marker, so their locally built books can silently diverge; reconnect or re-fetch `GET /books/{symbol}` to resync. |
+| **Acknowledged but torn final WAL record** | A damaged final record is truncated even if it was acknowledged (e.g. under `NO_FSYNC` after power loss). |
+| **Zero-filled WAL tail (power loss on some filesystems)** | Treated as corruption: startup fails closed. An operator must back up the WAL, verify the tail is all zero, and truncate manually; not automated. |
 | **Slow WebSocket consumer** | Each WebSocket client has a bounded outbound queue (`ome.feed.client-queue-capacity`, default `1024`). Overflow evicts only that client asynchronously with close status `1008 POLICY_VIOLATION`. |
 | **Power cut before disk flush** | Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, any order that has entered the matcher or returned `200`/`201` was already `fsync`ed; in-flight orders not yet drained by the sequencer (or page-cache writes under `NO_FSYNC`) can be lost. |
 | **Known architectural limits** | 1. **Single-JVM memory ceiling:** Open resting orders and the `clientOrderId` idempotency map reside in heap; long-running deployments would need periodic book snapshotting, WAL log compaction/rotation, and TTL eviction on the idempotency cache.<br>2. **Single matching thread:** Eliminates lock contention and preserves global ordering across symbols, at the cost of bounding CPU matching capacity to one core.<br>3. **No TLS, authentication, or user accounts:** Designed strictly as an internal/local single-node engine prototype. |
