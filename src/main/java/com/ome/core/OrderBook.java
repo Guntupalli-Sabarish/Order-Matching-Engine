@@ -29,6 +29,8 @@ public final class OrderBook {
     private PriceLevel bestAsk;
     private PriceLevel lastBidLevel;
     private PriceLevel lastAskLevel;
+    private boolean hasSeq;
+    private long lastSeq;
 
     public OrderBook(String symbol) {
         if (symbol == null || symbol.isBlank()) {
@@ -157,6 +159,22 @@ public final class OrderBook {
             LongSupplier tradeIdSupplier,
             List<LevelDelta> levelDeltas,
             TradeListener tradeListener) {
+        if (clientOrderId == null || clientOrderId.isBlank()) {
+            throw new IllegalArgumentException("clientOrderId must be non-blank");
+        }
+        if (side == null) {
+            throw new IllegalArgumentException("side must not be null");
+        }
+        if (tradeIdSupplier == null) {
+            throw new IllegalArgumentException("tradeIdSupplier must not be null");
+        }
+        validateMonotonicSeq(seq);
+        if (ordersById.get(orderId) != null) {
+            throw new IllegalArgumentException("Duplicate resting orderId: " + orderId);
+        }
+        hasSeq = true;
+        lastSeq = seq;
+
         boolean isBuy = side == Side.BUY;
         Side oppositeSide = side.opposite();
         long remaining = quantity;
@@ -360,7 +378,18 @@ public final class OrderBook {
         return cancel(seq, orderId, timestamp, null);
     }
 
+    private void validateMonotonicSeq(long seq) {
+        if (hasSeq && seq <= lastSeq) {
+            throw new IllegalArgumentException(
+                    "Sequence number must strictly increase: got " + seq + " after " + lastSeq);
+        }
+    }
+
     public CancelResult cancel(long seq, long orderId, long timestamp, List<LevelDelta> levelDeltas) {
+        validateMonotonicSeq(seq);
+        hasSeq = true;
+        lastSeq = seq;
+
         OrderNode node = ordersById.remove(orderId);
         if (node == null) {
             return CancelResult.notFound(seq, orderId, timestamp, "ORDER_NOT_FOUND");

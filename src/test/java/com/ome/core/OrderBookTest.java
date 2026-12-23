@@ -210,4 +210,84 @@ class OrderBookTest {
         assertThrows(IllegalArgumentException.class,
                 () -> book.matchMarket(1, 1, "x", Side.BUY, -5, 1, tradeIds::getAndIncrement));
     }
+
+    @Test
+    void rejectsDuplicateRestingOrderIdWithoutCorruptingBook() {
+        book.matchLimit(1, 1, "b1", Side.BUY, 100, 10, 1, tradeIds::getAndIncrement);
+
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(2, 1, "b2", Side.BUY, 101, 20, 2, tradeIds::getAndIncrement));
+
+        assertEquals(1, book.openOrderCount());
+        assertEquals(1, book.bidLevelCount());
+        assertEquals(100L, book.bestBidPrice());
+        assertEquals(List.of(new BookLevelSnapshot(100, 10, 1)), book.snapshot(1).bids());
+    }
+
+    @Test
+    void rejectsNullSideWithoutMutatingBook() {
+        book.matchLimit(1, 1, "s1", Side.SELL, 100, 10, 1, tradeIds::getAndIncrement);
+
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(2, 2, "b1", null, 100, 5, 2, tradeIds::getAndIncrement));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchMarket(2, 2, "m1", null, 5, 2, tradeIds::getAndIncrement));
+
+        assertEquals(1, book.openOrderCount());
+        assertEquals(List.of(new BookLevelSnapshot(100, 10, 1)), book.snapshot(1).asks());
+    }
+
+    @Test
+    void rejectsNullTradeIdSupplierBeforeMutatingBook() {
+        book.matchLimit(1, 1, "s1", Side.SELL, 100, 10, 1, tradeIds::getAndIncrement);
+
+        // Crossing limit order must not partially fill or remove maker when supplier is null.
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(2, 2, "b1", Side.BUY, 100, 10, 2, null));
+        // Non-crossing limit order and market order must fail eagerly as well.
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(3, 3, "b2", Side.BUY, 90, 5, 3, null));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchMarket(4, 4, "m1", Side.BUY, 10, 4, null));
+
+        assertEquals(1, book.openOrderCount());
+        assertEquals(List.of(new BookLevelSnapshot(100, 10, 1)), book.snapshot(1).asks());
+    }
+
+    @Test
+    void rejectsInvalidClientOrderIdentifiers() {
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(1, 1, null, Side.BUY, 100, 10, 1, tradeIds::getAndIncrement));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(1, 1, "   ", Side.BUY, 100, 10, 1, tradeIds::getAndIncrement));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchMarket(1, 1, null, Side.BUY, 10, 1, tradeIds::getAndIncrement));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchMarket(1, 1, "", Side.BUY, 10, 1, tradeIds::getAndIncrement));
+        assertEquals(0, book.openOrderCount());
+    }
+
+    @Test
+    void rejectsRepeatedAndOutOfOrderSequenceNumbers() {
+        book.matchLimit(10, 1, "b1", Side.BUY, 100, 10, 1, tradeIds::getAndIncrement);
+
+        // Repeated seq
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(10, 2, "b2", Side.BUY, 101, 10, 2, tradeIds::getAndIncrement));
+        // Decreasing seq
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchLimit(9, 2, "b2", Side.BUY, 101, 10, 2, tradeIds::getAndIncrement));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.matchMarket(9, 2, "m1", Side.SELL, 5, 2, tradeIds::getAndIncrement));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.cancel(9, 1, 2));
+        assertThrows(IllegalArgumentException.class,
+                () -> book.cancel(10, 1, 2));
+
+        // Strictly increasing seq (including gaps across symbols) succeeds.
+        assertEquals(OrderStatus.ACCEPTED,
+                book.matchLimit(15, 2, "b2", Side.BUY, 101, 5, 3, tradeIds::getAndIncrement).status());
+        assertTrue(book.cancel(20, 1, 4).cancelled());
+        assertEquals(1, book.openOrderCount());
+    }
 }
