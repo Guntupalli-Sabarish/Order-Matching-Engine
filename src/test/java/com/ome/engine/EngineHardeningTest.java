@@ -51,13 +51,20 @@ class EngineHardeningTest {
                     .get(5, TimeUnit.SECONDS);
             assertEquals(OrderStatus.ACCEPTED, first.matchResult().status());
 
-            // Second order crashes the sequencer thread; its future MUST fail immediately (not hang).
-            CompletableFuture<EngineOutput> failing = runtime.gateway()
-                    .submitOrder("boom-2", "AAPL", Side.BUY, OrderType.LIMIT, 100, 10);
-
-            ExecutionException execEx = assertThrows(
-                    ExecutionException.class, () -> failing.get(5, TimeUnit.SECONDS));
-            assertInstanceOf(EngineUnavailableException.class, execEx.getCause());
+            // Second order crashes the sequencer thread; it may fail either synchronously during enqueue
+            // (if sequencer fails before enqueue returns) or asynchronously via the returned future.
+            boolean failedWithUnavailable = false;
+            try {
+                CompletableFuture<EngineOutput> failing = runtime.gateway()
+                        .submitOrder("boom-2", "AAPL", Side.BUY, OrderType.LIMIT, 100, 10);
+                ExecutionException execEx = assertThrows(
+                        ExecutionException.class, () -> failing.get(5, TimeUnit.SECONDS));
+                assertInstanceOf(EngineUnavailableException.class, execEx.getCause());
+                failedWithUnavailable = true;
+            } catch (EngineUnavailableException ex) {
+                failedWithUnavailable = true;
+            }
+            assertTrue(failedWithUnavailable);
 
             assertFalse(runtime.isHealthy());
             assertNotNull(runtime.fatalFailure());
