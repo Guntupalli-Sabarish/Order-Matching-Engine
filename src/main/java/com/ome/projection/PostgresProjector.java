@@ -4,6 +4,8 @@ import com.ome.api.EngineOutputListener;
 import com.ome.api.OmeProperties;
 import com.ome.core.CancelResult;
 import com.ome.core.MatchResult;
+import com.ome.core.OrderLimits;
+import com.ome.core.OrderStatus;
 import com.ome.core.Trade;
 import com.ome.engine.EngineEvent;
 import com.ome.engine.EngineOutput;
@@ -310,7 +312,7 @@ public class PostgresProjector implements EngineOutputListener, Closeable {
                     }
                     if (output.isSubmit()) {
                         MatchResult mr = output.matchResult();
-                        if (mr.isConflict()) {
+                        if (mr.isConflict() || !isPersistableOrder(mr)) {
                             continue;
                         }
                         insertOrder.setLong(1, mr.orderId());
@@ -394,6 +396,16 @@ public class PostgresProjector implements EngineOutputListener, Closeable {
                 throw e;
             }
         }
+    }
+
+    private static boolean isPersistableOrder(MatchResult mr) {
+        if (mr.status() != OrderStatus.REJECTED) {
+            return true;
+        }
+        return OrderLimits.validateIdentifier(
+                        mr.clientOrderId(), "clientOrderId", OrderLimits.MAX_CLIENT_ORDER_ID_LENGTH) == null
+                && OrderLimits.validateIdentifier(
+                        mr.symbol(), "symbol", OrderLimits.MAX_SYMBOL_LENGTH) == null;
     }
 
     private static long queryCheckpoint(Connection conn) throws SQLException {

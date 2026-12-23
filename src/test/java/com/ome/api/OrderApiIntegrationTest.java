@@ -178,6 +178,12 @@ class OrderApiIntegrationTest {
                 "/orders",
                 new SubmitOrderRequest("bad\u0000id", "AAPL", Side.BUY, OrderType.LIMIT, 100L, 10L),
                 ErrorResponse.class).getStatusCode());
+
+        // 32 'ß' characters expand to 64 'S' characters when uppercased -> must be rejected with 400
+        assertEquals(HttpStatus.BAD_REQUEST, restTemplate.postForEntity(
+                "/orders",
+                new SubmitOrderRequest("eszett-sym", "ß".repeat(32), Side.BUY, OrderType.LIMIT, 100L, 10L),
+                ErrorResponse.class).getStatusCode());
     }
 
     @Test

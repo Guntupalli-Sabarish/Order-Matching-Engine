@@ -42,8 +42,10 @@ public class OrderController {
     public ResponseEntity<?> submitOrder(@RequestBody SubmitOrderRequest request) {
         String clientOrderId = validateIdentifier(
                 request.clientOrderId(), "clientOrderId", OrderLimits.MAX_CLIENT_ORDER_ID_LENGTH);
-        String symbol = validateIdentifier(
-                request.symbol(), "symbol", OrderLimits.MAX_SYMBOL_LENGTH).toUpperCase(Locale.ROOT);
+        String normalizedSymbol = request.symbol() == null
+                ? null
+                : request.symbol().trim().toUpperCase(Locale.ROOT);
+        String symbol = validateIdentifier(normalizedSymbol, "symbol", OrderLimits.MAX_SYMBOL_LENGTH);
         if (request.side() == null) {
             throw new IllegalArgumentException("side must be BUY or SELL");
         }

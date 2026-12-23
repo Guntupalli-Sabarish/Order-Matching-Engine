@@ -218,6 +218,29 @@ class PostgresProjectorIntegrationTest {
         assertTrue(projector.isHealthy());
     }
 
+    @Test
+    @Order(4)
+    void oversizedRejectedSymbolDoesNotStallProjector() throws Exception {
+        // Bypass REST validation to verify defense-in-depth inside PostgresProjector against VARCHAR(32) overflow.
+        EngineOutput rejected = engineRuntime.gateway()
+                .submitOrder("direct-oversized-sym", "S".repeat(64), Side.BUY, OrderType.LIMIT, 100L, 10L)
+                .get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(OrderStatus.REJECTED, rejected.matchResult().status());
+
+        // Subsequent valid order must still project cleanly without projector stalling.
+        ResponseEntity<OrderResponse> valid = restTemplate.postForEntity(
+                "/orders",
+                new SubmitOrderRequest("pg-after-oversized", "GOOG", Side.BUY, OrderType.LIMIT, 15000L, 5L),
+                OrderResponse.class);
+        assertEquals(HttpStatus.CREATED, valid.getStatusCode());
+
+        awaitProjectorSeq(engineRuntime.lastSeq(), 15_000L);
+        assertTrue(projector.isHealthy());
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM orders WHERE client_order_id = ?", Integer.class, "pg-after-oversized");
+        assertEquals(1, count);
+    }
+
     private void awaitProjectorSeq(long targetSeq, long timeoutMs) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {

@@ -116,8 +116,8 @@ public final class BinaryJournal implements Closeable {
 
             long frameBytes = (long) JournalCodec.LENGTH_FIELD_BYTES + bodyLen + JournalCodec.CRC_BYTES;
             if (remainingFile < frameBytes) {
-                // Incomplete last record: if enough header bytes exist, verify monotonic seq & valid type
-                // so a corrupted mid-file length field does not masquerade as a torn tail.
+                // Before treating this as an incomplete last record, verify header sanity AND scan the
+                // remaining bytes for any later valid CRC32-verified frame (catches mid-file length corruption).
                 if (remainingFile >= JournalCodec.LENGTH_FIELD_BYTES + JournalCodec.HEADER_BYTES) {
                     ByteBuffer hdr = ByteBuffer.allocate(JournalCodec.HEADER_BYTES);
                     if (readFully(ch, hdr, offset + JournalCodec.LENGTH_FIELD_BYTES) == JournalCodec.HEADER_BYTES) {
@@ -136,6 +136,13 @@ public final class BinaryJournal implements Closeable {
                                     offset);
                         }
                     }
+                }
+                long laterValidOffset = findLaterValidFrameOffset(ch, offset, fileSize, lastSeq, readCrc);
+                if (laterValidOffset >= 0) {
+                    throw new JournalCorruptionException(
+                            "Mid-file WAL length corruption at offset " + offset
+                                    + ": valid later frame found at offset " + laterValidOffset,
+                            offset);
                 }
                 break;
             }
@@ -172,6 +179,50 @@ public final class BinaryJournal implements Closeable {
 
         long truncatedBytes = fileSize - offset;
         return new ReplayStats(records, lastSeq, truncatedBytes, offset);
+    }
+
+    /**
+     * Scans remaining bytes after {@code offset} for any CRC32-verified frame with {@code seq > lastSeq}.
+     * Because this only runs when {@code remainingFile < MAX_LENGTH + 8} (~1 KB), scanning every byte
+     * offset is bounded and catches mid-file length corruption that would otherwise look like a torn tail.
+     */
+    private static long findLaterValidFrameOffset(
+            FileChannel ch, long offset, long fileSize, long lastSeq, CRC32 scanCrc) throws IOException {
+        int minFrameBytes = JournalCodec.LENGTH_FIELD_BYTES + JournalCodec.MIN_LENGTH + JournalCodec.CRC_BYTES;
+        long remaining = fileSize - offset;
+        if (remaining <= minFrameBytes) {
+            return -1L;
+        }
+        byte[] tail = new byte[(int) remaining];
+        ByteBuffer buf = ByteBuffer.wrap(tail);
+        int read = readFully(ch, buf, offset);
+        if (read <= minFrameBytes) {
+            return -1L;
+        }
+        for (int i = 1; i <= read - minFrameBytes; i++) {
+            int candidateLen = ((tail[i] & 0xFF) << 24)
+                    | ((tail[i + 1] & 0xFF) << 16)
+                    | ((tail[i + 2] & 0xFF) << 8)
+                    | (tail[i + 3] & 0xFF);
+            if (candidateLen < JournalCodec.MIN_LENGTH || candidateLen > JournalCodec.MAX_LENGTH) {
+                continue;
+            }
+            int candidateFrame = JournalCodec.LENGTH_FIELD_BYTES + candidateLen + JournalCodec.CRC_BYTES;
+            if (i + candidateFrame > read) {
+                continue;
+            }
+            byte[] candidateBody = new byte[candidateLen + JournalCodec.CRC_BYTES];
+            System.arraycopy(tail, i + JournalCodec.LENGTH_FIELD_BYTES, candidateBody, 0, candidateBody.length);
+            try {
+                JournalRecord decoded = JournalCodec.decodeBody(candidateLen, candidateBody, scanCrc);
+                if (decoded.seq() > lastSeq) {
+                    return offset + i;
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Not a valid frame at byte i; keep scanning.
+            }
+        }
+        return -1L;
     }
 
     public void append(JournalRecord record) {

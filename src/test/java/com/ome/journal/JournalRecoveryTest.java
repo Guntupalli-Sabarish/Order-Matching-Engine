@@ -249,4 +249,34 @@ class JournalRecoveryTest {
         }
         assertEquals(sizeBefore, Files.size(journalPath));
     }
+
+    @Test
+    void refusesToStartWhenMidFileLengthCorruptedToValidUpperBound() throws Exception {
+        for (int badLength : new int[]{500, 1_000}) {
+            Path journalPath = tempDir.resolve("midfile-len-" + badLength + ".wal");
+            List<JournalRecord> records = new ArrayList<>();
+            for (int i = 1; i <= 10; i++) {
+                records.add(new JournalRecord.SubmitOrderRecord(
+                        i, 1_000L + i, "ord-" + i, "AAPL", Side.BUY, OrderType.LIMIT, 100L + i, 10L));
+            }
+            try (BinaryJournal j = new BinaryJournal(journalPath, FlushPolicy.FSYNC_EVERY_BATCH)) {
+                j.appendBatch(records);
+            }
+
+            // Overwrite ONLY the 4-byte length field of record 2 with 500 or 1000 (<= MAX_LENGTH, > remaining file).
+            int firstFrameSize = JournalCodec.frameSize(records.get(0));
+            byte[] bytes = Files.readAllBytes(journalPath);
+            ByteBuffer.wrap(bytes, firstFrameSize, 4).putInt(badLength);
+            Files.write(journalPath, bytes);
+
+            long sizeBefore = Files.size(journalPath);
+            try (EngineRuntime runtime = new EngineRuntime(EngineConfig.defaults(journalPath))) {
+                assertThrows(JournalCorruptionException.class, runtime::start);
+                assertFalse(runtime.isHealthy());
+            }
+            // File MUST NOT be truncated to 1 record when records 3..10 still exist after the damaged length field.
+            assertEquals(sizeBefore, Files.size(journalPath));
+            assertTrue(java.util.Arrays.equals(bytes, Files.readAllBytes(journalPath)));
+        }
+    }
 }
