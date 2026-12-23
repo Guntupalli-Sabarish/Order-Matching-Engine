@@ -222,14 +222,16 @@ Post-optimization JFR `allocation-by-class` confirmed **`HashMap$Node` (0.00%)**
 
 Measured end-to-end from caller submission (`CompletableFuture` enqueue or HTTP client request) through WAL journaling, single-thread matching, `ReadModel` update, and response completion across 4 symbols (`AAPL`, `MSFT`, `NVDA`, `GOOG`):
 
-| Scenario | Client Threads | Measured Ops | Throughput (ops/s) | p50 | p95 | p99 | p99.9 |
+| Scenario | Concurrent clients | Measured Ops | Throughput (ops/s) | p50 | p95 | p99 | p99.9 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Engine pipeline (`NO_FSYNC`) | 4 | 100,000 | **30,354** | 0.11 ms | 0.18 ms | **0.27 ms** | 2.27 ms |
-| Engine pipeline (`FSYNC_EVERY_BATCH`, max batch 256) | 64 (virtual) | 20,000 | **5,788** | 8.56 ms | 21.93 ms | **28.15 ms** | 58.89 ms |
-| Engine pipeline (`FSYNC_EVERY_COMMAND`) | 1 | 400 | **225** | 4.16 ms | 5.23 ms | **8.14 ms** | 27.12 ms |
-| Live HTTP `POST /orders` (`FSYNC_EVERY_BATCH`) | 32 (virtual) | 6,000 | **1,269** | 21.95 ms | 43.19 ms | **55.61 ms** | 73.58 ms |
+| Engine pipeline (`NO_FSYNC`) | 4 | 100,000 | **28,216** | 0.12 ms | 0.21 ms | **0.34 ms** | 2.48 ms |
+| Engine pipeline (`FSYNC_EVERY_BATCH`, max batch 256) | 64 | 20,000 | **5,923** | 9.83 ms | 13.37 ms | **15.38 ms** | 39.48 ms |
+| Engine pipeline (`FSYNC_EVERY_BATCH`, max batch 256) | 256 | 20,000 | **19,032** | 10.22 ms | 19.08 ms | **29.78 ms** | 30.79 ms |
+| Engine pipeline (`FSYNC_EVERY_BATCH`, max batch 256) | 1,024 | 20,480 | **41,508** | 21.51 ms | 42.15 ms | **52.39 ms** | 52.61 ms |
+| Engine pipeline (`FSYNC_EVERY_COMMAND`) | 1 | 400 | **202** | 4.82 ms | 5.87 ms | **7.64 ms** | 13.28 ms |
+| Live HTTP `POST /orders` (`FSYNC_EVERY_BATCH`) | 32 (virtual) | 6,000 | **1,197** | 22.75 ms | 47.34 ms | **61.60 ms** | 72.93 ms |
 
-*Single-run measurements on the 4-vCPU KVM guest above, taken before the `ReadModel` and validation rewrites (commit `842f8fc`); not re-measured since. The `FSYNC_EVERY_BATCH` row is 5.8k ops/s at 64 concurrent closed-loop clients, so batches could not exceed 64 even though the max batch is 256. Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, tail latency is dominated by virtualized block-storage `fsync` jitter (milliseconds), not the ~50 ns saved in `OrderBook`; use the JMH table above to evaluate the in-memory `OrderBook` optimization in isolation.*
+*Single run each on a 4-vCPU KVM guest, measured at commit `6326f1a` (after the `ReadModel` and validation changes). Closed-loop clients: with `FSYNC_EVERY_BATCH`, throughput rises with concurrency (5.9k at 64, 19k at 256, 41.5k at 1,024 clients) because more commands share each `fsync`; latency rises too. Tail latency under fsync policies is dominated by virtualized storage `fsync` jitter. Results are single runs, not averaged.*
 
 ---
 

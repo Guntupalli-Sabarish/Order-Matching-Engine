@@ -62,13 +62,16 @@ public final class LoadTestRunner {
                     10_000,
                     100_000);
 
-            ScenarioMetrics batchFsync = runEngineScenario(
-                    "Engine pipeline (FSYNC_EVERY_BATCH)",
-                    scratchDir.resolve("batch-fsync.wal"),
-                    FlushPolicy.FSYNC_EVERY_BATCH,
-                    64,
-                    2_000,
-                    20_000);
+            java.util.List<ScenarioMetrics> batchRuns = new java.util.ArrayList<>();
+            for (int clients : new int[]{64, 256, 1024}) {
+                batchRuns.add(runEngineScenario(
+                        "Engine pipeline (FSYNC_EVERY_BATCH)",
+                        scratchDir.resolve("batch-fsync-" + clients + ".wal"),
+                        FlushPolicy.FSYNC_EVERY_BATCH,
+                        clients,
+                        clients * 4,
+                        Math.max(20_000, clients * 20)));
+            }
 
             ScenarioMetrics cmdFsync = runEngineScenario(
                     "Engine pipeline (FSYNC_EVERY_COMMAND)",
@@ -88,7 +91,7 @@ public final class LoadTestRunner {
             System.out.println();
             System.out.println("| Scenario | Threads | Ops | Throughput (ops/s) | p50 (us) | p95 (us) | p99 (us) | p99.9 (us) | max (us) |");
             System.out.println("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-            for (ScenarioMetrics m : new ScenarioMetrics[]{noFsync, batchFsync, cmdFsync, httpBatch}) {
+            for (ScenarioMetrics m : java.util.stream.Stream.of(java.util.List.of(noFsync), batchRuns, java.util.List.of(cmdFsync, httpBatch)).flatMap(java.util.List::stream).toArray(ScenarioMetrics[]::new)) {
                 System.out.printf(
                         Locale.ROOT,
                         "| %s | %d | %,d | %,.0f | %,.1f | %,.1f | %,.1f | %,.1f | %,.1f |%n",
