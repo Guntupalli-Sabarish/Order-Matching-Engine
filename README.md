@@ -47,26 +47,37 @@ This engine solves that problem on a single Java 21 server by isolating a **100%
 
 - Java 21 (`openjdk 21+`)
 - Maven 3.9+
-- Docker (for PostgreSQL 18 via Docker Compose and Testcontainers integration tests)
+- Docker *(optional for trying the server — only needed for PostgreSQL 18 persistence and the Testcontainers integration tests)*
 
-### Start PostgreSQL 18 & Run the Server
+### Clone & Run the Server
 
 ```bash
+git clone https://github.com/Guntupalli-Sabarish/Order-Matching-Engine.git
+cd Order-Matching-Engine
+
+# Optional: start PostgreSQL 18 if you want async DB projection
 docker compose up -d
+
 mvn spring-boot:run
 ```
 
-> Note: Because HikariCP is configured with `initialization-fail-timeout: -1` and `PostgresProjector` initializes schema lazily on its background worker, the server boots and matches orders normally even if PostgreSQL is down at startup.
+> Note: Because HikariCP is configured with `initialization-fail-timeout: -1` and `PostgresProjector` initializes schema lazily on its background worker, the server boots and matches orders normally even if PostgreSQL is not running.
 
 ## Try it
 
 ```bash
-# Place a resting ask: SELL 40 AAPL @ 10005 ticks
+# 1. Place a resting ask: SELL 40 AAPL @ 10005 ticks (orderId 1)
 curl -s -X POST http://localhost:8080/orders \
   -H "Content-Type: application/json" \
   -d '{"clientOrderId":"ask-1","symbol":"AAPL","side":"SELL","type":"LIMIT","price":10005,"quantity":40}'
 
-# Place a crossing buy: BUY 100 AAPL @ 10006 ticks
+# 2. Place a second resting ask: SELL 30 AAPL @ 10006 ticks (orderId 2)
+curl -s -X POST http://localhost:8080/orders \
+  -H "Content-Type: application/json" \
+  -d '{"clientOrderId":"ask-2","symbol":"AAPL","side":"SELL","type":"LIMIT","price":10006,"quantity":30}'
+
+# 3. Place a crossing buy: BUY 100 AAPL @ 10006 ticks (orderId 3)
+# Expected result: PARTIALLY_FILLED — 70 filled, 30 resting at 10006.
 curl -s -X POST http://localhost:8080/orders \
   -H "Content-Type: application/json" \
   -d '{"clientOrderId":"buy-1","symbol":"AAPL","side":"BUY","type":"LIMIT","price":10006,"quantity":100}'
@@ -77,9 +88,11 @@ curl -s http://localhost:8080/books/AAPL
 # Query order status by clientOrderId
 curl -s http://localhost:8080/orders/buy-1
 
-# Cancel resting order by numeric orderId
-curl -s -X DELETE http://localhost:8080/orders/2
+# Cancel the resting buy remainder by numeric orderId
+curl -s -X DELETE http://localhost:8080/orders/3
 ```
+
+> **Rerunning these examples:** State persists in `./data/engine.wal`, so running the same commands again returns the original results as duplicates (`duplicate: true`). For a fresh start, stop the server and delete `./data/engine.wal`. If you also started PostgreSQL, run `docker compose down -v` to clear its volume.
 
 ---
 
@@ -140,7 +153,7 @@ src/main/java/com/ome/
 | `DELETE /orders/{orderId}` | Cancel a resting limit order | `200` cancelled in O(1) (prunes empty price level), `404` unknown or already filled/cancelled, `400` invalid ID, `202` timeout, `503` queue full or engine halted |
 | `GET /orders/{clientOrderId}` | Query order status and fills | `200` current order state & trade list from `ReadModel`, `404` unknown `clientOrderId` |
 | `GET /books/{symbol}` | Non-blocking order book snapshot | `200` aggregated bids (descending) and asks (ascending) read from the in-memory `ReadModel`; never touches the matcher thread |
-| `GET /health` | Pipeline and projector health check | `200` (`UP`) when sequencer, matcher, and outbound threads are alive; `503` (`DOWN`) if any pipeline thread halted |
+| `GET /health` | Pipeline and projector health check | `200` (`UP`) when sequencer, matcher, and outbound threads are alive — **even if the projector is unhealthy** (reported as `projectorHealthy: false` in the JSON body); `503` (`DOWN`) if any pipeline thread halted |
 | `WS /ws/market-data` | Live trades & level deltas (`?symbol=AAPL` optional) | Streams `TRADE` and `BOOK_DELTA` JSON frames; per-client bounded queue drops slow consumers with WebSocket close code `1008` (`POLICY_VIOLATION`) |
 
 ---
@@ -179,7 +192,7 @@ Configured via `ome.flush-policy` in `src/main/resources/application.yml` (defau
 | **Client retries or reuses `clientOrderId`** | An identical retry returns the original `MatchResult` (`duplicate: true`) without matching twice. Reusing an existing `clientOrderId` with different symbol, side, type, price, or quantity is rejected with HTTP `409 Conflict` without modifying the original order. |
 | **PostgreSQL is down (at boot or mid-run)** | Matching, journaling, REST queries, and WebSocket streaming continue unaffected. `PostgresProjector` backs off and replays missed records from the WAL via a separate read-only `FileChannel`, skipping any `seq <= projector_checkpoint.last_applied_seq`. If the WAL's max sequence is behind the database checkpoint (e.g., deleted WAL), the projector refuses to silently skip new orders and reports unhealthy. |
 | **WebSocket broadcast queue full** | The shared broadcast queue drops events and only increments a counter. Subscribers are not notified and receive no gap marker, so their locally built books can silently diverge; reconnect or re-fetch `GET /books/{symbol}` to resync. |
-| **Acknowledged but torn final WAL record** | A damaged final record is truncated even if it was acknowledged (e.g. under `NO_FSYNC` after power loss). |
+| **Acknowledged but torn final WAL record** | A damaged final record is truncated even if it was acknowledged — whether from `NO_FSYNC` after power loss or from later disk damage to an `fsync`ed final record. |
 | **Zero-filled WAL tail (power loss on some filesystems)** | Treated as corruption: startup fails closed. An operator must back up the WAL, verify the tail is all zero, and truncate manually; not automated. |
 | **Slow WebSocket consumer** | Each WebSocket client has a bounded outbound queue (`ome.feed.client-queue-capacity`, default `1024`). Overflow evicts only that client asynchronously with close status `1008 POLICY_VIOLATION`. |
 | **Power cut before disk flush** | Under `FSYNC_EVERY_BATCH` and `FSYNC_EVERY_COMMAND`, any order that has entered the matcher or returned `200`/`201` was already `fsync`ed; in-flight orders not yet drained by the sequencer (or page-cache writes under `NO_FSYNC`) can be lost. |
